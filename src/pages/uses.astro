@@ -1,0 +1,102 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import Breadcrumbs from '../components/Breadcrumbs.astro';
+import { graph, breadcrumbSchema } from '../lib/schema';
+
+const crumbs = [
+  { name: 'Home', path: '/' },
+  { name: 'Uses', path: '/uses/' },
+];
+const groups = [
+  {
+    title: 'Languages & frameworks',
+    items: [
+      ['TypeScript (strict)', 'Default for anything web. Strict mode and no `any`, with Zod at every boundary.'],
+      ['Next.js 15 + React 19', 'For product front ends that need auth, i18n and server rendering.'],
+      ['NestJS on Fastify', 'For APIs with real domain logic: guards for authorization, modules per bounded context.'],
+      ['Django + DRF', 'Fast to build data-heavy back ends; great admin; easy to test.'],
+      ['FastAPI', 'Small Python services and dashboards (Stockbot uses it).'],
+      ['Astro', 'Content sites like this one: zero JS by default.'],
+    ],
+  },
+  {
+    title: 'Data & infrastructure',
+    items: [
+      ['PostgreSQL 16', 'Exclusion constraints, row-level security, pgvector for retrieval, `tstzrange` for time.'],
+      ['Redis + BullMQ', 'Queues, rate limiting, presence and scheduled jobs.'],
+      ['Docker + Terraform', 'Reproducible local stacks and AWS infrastructure (ca-central-1 for Canadian data).'],
+      ['GitHub Actions', 'Typecheck, lint, tests, accessibility and AI eval gates on every PR.'],
+    ],
+  },
+  {
+    title: 'AI engineering',
+    items: [
+      ['Anthropic Claude', 'Primary model for structured extraction, tool-using agents and explanations.'],
+      ['OpenAI', 'Fallback provider behind a router with a circuit breaker; speech-to-text.'],
+      ['Langfuse', 'Tracing prompts, cost and latency per feature.'],
+      ['Record & replay evals', 'Real model responses recorded once, replayed in CI, so the gate costs nothing per PR.'],
+    ],
+  },
+  {
+    title: 'Testing & quality',
+    items: [
+      ['Vitest + Testcontainers', 'Unit and integration tests against real Postgres and Redis.'],
+      ['Playwright + axe-core', 'End-to-end flows with an accessibility scan on every page.'],
+      ['k6', 'Load testing booking and queue endpoints.'],
+    ],
+  },
+  {
+    title: 'Editor & terminal',
+    items: [
+      ['VS Code', 'Main editor, with ESLint and Prettier on save.'],
+      ['Claude Code', 'Agentic coding in the terminal for large, well-specified builds.'],
+      ['Windows + WSL / Git Bash', 'My day-to-day setup.'],
+    ],
+  },
+];
+---
+
+<BaseLayout
+  title="Uses: Tools & Stack of Nimesh Poudel"
+  description="The languages, frameworks, databases, AI tools and testing setup Nimesh Poudel uses to build full-stack web platforms and production AI features."
+  path="/uses/"
+  ogImage="/og/uses.png"
+  jsonLd={graph(breadcrumbSchema(crumbs))}
+>
+  <section class="section">
+    <div class="prose-width prose">
+      <Breadcrumbs items={crumbs} />
+      <h1>Uses</h1>
+      <p class="lead">The tools I reach for and why. Everything here is used in a project on this site.</p>
+      {
+        groups.map((g) => (
+          <>
+            <h2>{g.title}</h2>
+            <dl class="uses">
+              {g.items.map(([name, why]) => (
+                <div>
+                  <dt>{name}</dt>
+                  <dd>{why}</dd>
+                </div>
+              ))}
+            </dl>
+          </>
+        ))
+      }
+    </div>
+  </section>
+</BaseLayout>
+
+<style>
+  .uses {
+    display: grid;
+    gap: 0.9rem;
+  }
+  .uses dt {
+    font-weight: 700;
+  }
+  .uses dd {
+    margin: 0.1rem 0 0;
+    color: var(--muted);
+  }
+</style>

@@ -1,0 +1,66 @@
+---
+title: 'Grocery Storefront: E-commerce with a Node.js API'
+seoTitle: 'Grocery E-commerce Storefront with Express & JWT'
+description: 'Case study: a multi-page grocery e-commerce storefront with an Express REST API, JWT auth, bcrypt passwords, cart, wishlist, checkout and order history.'
+summary: 'A grocery e-commerce storefront: product catalogue, categories, cart, wishlist, checkout, order history and a user dashboard, backed by a token-authenticated Express REST API.'
+role: 'Full-stack developer: front-end integration and REST API'
+period: '2024'
+categories: ['E-commerce', 'Full-Stack']
+stack: ['JavaScript', 'HTML', 'CSS', 'Node.js', 'Express', 'JWT', 'bcrypt', 'REST API', 'Render', 'Vercel']
+languages: ['JavaScript']
+repo: 'https://github.com/nimeshpoudel7/grocery'
+highlights:
+  - { value: '20', label: 'REST endpoints' }
+  - { value: '15', label: 'storefront pages' }
+  - { value: 'JWT', label: 'token auth on every account route' }
+order: 4
+featured: false
+published: 2026-12-08
+---
+
+import Flow from '../../components/Flow.astro';
+
+## The goal
+
+Build a complete shopping flow end to end. A visitor browses products and categories, creates an account, saves items to a wishlist, fills a cart, checks out, and later reviews past orders, all against a real API rather than hard-coded data.
+
+## Architecture
+
+<Flow
+  title="Grocery storefront architecture"
+  rows={[
+    [{ label: 'Storefront (15 pages)', sub: 'HTML · CSS · vanilla JS' }],
+    [{ label: 'Express REST API', sub: '20 endpoints · JWT middleware', accent: true }],
+    [{ label: 'Auth', sub: 'bcrypt · jsonwebtoken' }, { label: 'Catalogue', sub: 'products · categories' }, { label: 'Orders', sub: 'cart · checkout · history' }],
+  ]}
+  caption="A static multi-page front end calling a small Express API."
+/>
+
+The front end has 15 pages: home, product list, product details, cart, checkout, wishlist, sign in, create account, account settings, user dashboard, order history, order details, FAQ, contact and terms. It calls the API with `fetch` and keeps the session token on the client.
+
+The API exposes **20 endpoints**. Public routes cover products, popular products, random picks and categories. Everything tied to an account (wishlist, cart, orders, dashboard, password change) sits behind an `authenticateToken` middleware that verifies a JSON Web Token. Passwords are hashed with **bcrypt** before storage, and order IDs combine a timestamp with a random component.
+
+```js
+app.post('/register', async (req, res) => {
+  const { email, password } = req.body;
+  const hashedPassword = await bcrypt.hash(password, 10); // never store plain text
+  // …check for an existing account, then persist the user
+});
+
+app.get('/order-history', authenticateToken, (req, res) => {
+  // req.user comes from the verified JWT, so users only ever see their own orders
+});
+```
+
+## What I learned
+
+This project was where the full request lifecycle clicked for me: authentication middleware, per-user data scoping, and keeping cart and order state consistent between pages.
+
+## What I'd change today
+
+Looking back with production experience, I would:
+
+- **Move the JWT signing secret into an environment variable** and rotate it. It is currently in the source file.
+- **Replace JSON-file storage with PostgreSQL.** File writes are not atomic under concurrent requests, and serverless file systems are ephemeral.
+- Store the session token in an **httpOnly cookie** instead of `localStorage`, and add input validation (for example with Zod) on every route.
+- Add tests and an accessibility pass, the way my later projects like [Handshape](/projects/handshape/) do.

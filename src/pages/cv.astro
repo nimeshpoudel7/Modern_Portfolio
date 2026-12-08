@@ -1,0 +1,189 @@
+---
+import { getCollection } from 'astro:content';
+import BaseLayout from '../layouts/BaseLayout.astro';
+import Breadcrumbs from '../components/Breadcrumbs.astro';
+import { SITE } from '../data/site.js';
+import { EDUCATION, EXPERIENCE, CERTIFICATIONS, SKILLS } from '../data/profile';
+import { graph, breadcrumbSchema, personSchema, abs, PERSON_ID } from '../lib/schema';
+
+const projects = (await getCollection('projects')).sort((a, b) => a.data.order - b.data.order);
+const crumbs = [
+  { name: 'Home', path: '/' },
+  { name: 'CV', path: '/cv/' },
+];
+const jsonLd = graph(
+  personSchema(),
+  { '@type': 'ProfilePage', url: abs('/cv/'), name: `${SITE.name}: CV`, mainEntity: { '@id': PERSON_ID } },
+  breadcrumbSchema(crumbs),
+);
+---
+
+<BaseLayout
+  title="Nimesh Poudel CV: Full-Stack & AI Engineer, Toronto"
+  description="CV of Nimesh Poudel, Full-Stack & AI Engineer in Toronto: TypeScript, Python, PostgreSQL, Claude AI engineering, selected projects, skills and education."
+  path="/cv/"
+  ogImage="/og/cv.png"
+  type="profile"
+  jsonLd={jsonLd}
+>
+  <section class="section">
+    <div class="prose-width cv">
+      <Breadcrumbs items={crumbs} />
+      <header class="cv-head">
+        <div>
+          <h1>{SITE.name}</h1>
+          <p class="role">{SITE.jobTitle} · {SITE.location.city}, {SITE.location.region}, {SITE.location.country}</p>
+          <p class="contact">
+            <a href={`mailto:${SITE.email}`}>{SITE.email}</a> · <a href={SITE.url}>{new URL(SITE.url).host}</a> ·
+            <a href={SITE.social.linkedin}>LinkedIn</a> · <a href={SITE.social.github}>GitHub</a>
+          </p>
+        </div>
+        <button type="button" class="btn btn-ghost no-print" data-print>Save as PDF</button>
+      </header>
+
+      <h2>Summary</h2>
+      <p>
+        Full-stack engineer working in TypeScript and Python, focused on production web platforms and safe AI features. I have built a bilingual, WCAG 2.2 AA
+        sign-language services platform (Next.js, NestJS, PostgreSQL, LiveKit) with a human-approved multi-agent Claude coordinator and an AI eval suite that
+        gates CI, plus a Django/React lending platform with explainable risk scoring and Stripe repayments.
+      </p>
+
+      {
+        EXPERIENCE.length > 0 && (
+          <>
+            <h2>Experience</h2>
+            {EXPERIENCE.map((r) => (
+              <div class="item">
+                <h3>
+                  {r.title}, {r.company}
+                </h3>
+                <p class="muted">
+                  {r.place} · {r.period}
+                </p>
+                <ul>
+                  {r.points.map((p) => (
+                    <li>{p}</li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </>
+        )
+      }
+
+      <h2>Selected projects</h2>
+      {
+        projects.map((p) => (
+          <div class="item">
+            <h3>
+              <a href={`/projects/${p.id}/`}>{p.data.title}</a>
+            </h3>
+            <p class="muted">
+              {p.data.role} · {p.data.period}
+            </p>
+            <p>{p.data.summary}</p>
+            <p class="stack">{p.data.stack.slice(0, 8).join(' · ')}</p>
+          </div>
+        ))
+      }
+
+      <h2>Skills</h2>
+      <dl class="skills">
+        {
+          SKILLS.map((s) => (
+            <div>
+              <dt>{s.group}</dt>
+              <dd>{s.items.join(', ')}</dd>
+            </div>
+          ))
+        }
+      </dl>
+
+      <h2>Education</h2>
+      <ul>
+        {
+          EDUCATION.map((e) => (
+            <li>
+              <strong>{e.school}</strong>, {e.place}. {e.detail}
+            </li>
+          ))
+        }
+      </ul>
+
+      <h2>Certifications</h2>
+      <ul>{CERTIFICATIONS.map((c) => <li>{c}</li>)}</ul>
+    </div>
+  </section>
+</BaseLayout>
+
+<script>
+  document.querySelector('[data-print]')?.addEventListener('click', () => window.print());
+</script>
+
+<style>
+  .cv-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 1rem;
+    flex-wrap: wrap;
+    border-bottom: 2px solid var(--text);
+    padding-bottom: 1rem;
+    margin-bottom: 1.5rem;
+  }
+  .cv-head h1 {
+    margin-bottom: 0.2rem;
+  }
+  .role {
+    font-weight: 650;
+    margin: 0 0 0.3rem;
+  }
+  .contact {
+    margin: 0;
+    font-size: 0.95rem;
+  }
+  .cv h2 {
+    font-size: 1.25rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 0.3rem;
+    margin-top: 2rem;
+  }
+  .item {
+    margin-bottom: 1.25rem;
+  }
+  .item h3 {
+    margin: 0;
+    font-size: 1.08rem;
+  }
+  .item p {
+    margin: 0.2rem 0;
+  }
+  .stack {
+    font-family: var(--mono);
+    font-size: 0.82rem;
+    color: var(--muted);
+  }
+  .skills {
+    display: grid;
+    gap: 0.4rem;
+  }
+  .skills div {
+    display: grid;
+    grid-template-columns: 10rem 1fr;
+    gap: 1rem;
+  }
+  .skills dt {
+    font-weight: 700;
+  }
+  .skills dd {
+    margin: 0;
+  }
+  @media (max-width: 600px) {
+    .skills div {
+      grid-template-columns: 1fr;
+      gap: 0;
+    }
+  }
+</style>

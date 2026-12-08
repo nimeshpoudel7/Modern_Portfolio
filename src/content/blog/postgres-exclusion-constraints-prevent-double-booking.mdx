@@ -1,0 +1,176 @@
+---
+title: 'Zero Double-Bookings in Postgres with Exclusion Constraints'
+seoTitle: 'Prevent Double Booking in Postgres: Exclusion Constraints'
+description: 'How to make double-booking impossible in PostgreSQL with tstzrange, btree_gist and a partial EXCLUDE constraint, plus how to handle the error in your API.'
+pubDate: 2026-12-08
+tags: ['PostgreSQL', 'Concurrency', 'Database design', 'Scheduling']
+project: 'handshape'
+tldr: "Don't check for overlaps in application code. Store the booking as a tstzrange and add EXCLUDE USING gist (resource_id WITH =, during WITH &&) WHERE (status = 'accepted'). Postgres will reject the second overlapping booking, even when two requests race, with SQLSTATE 23P01, which your API turns into a 409."
+---
+
+Every scheduling product eventually ships the same bug. Two coordinators open the same interpreter's calendar, both see 10:00–12:00 free, and both click **Confirm** within a few milliseconds of each other. The application checks run (`SELECT … WHERE overlaps`), both pass, both `INSERT`s succeed, and one interpreter is booked into two hospitals at once.
+
+When I built the booking engine for [Handshape](/projects/handshape/), a sign-language interpreting platform, double-booking was not acceptable. An interpreter can't be in two places, and a missed medical appointment hurts a real person. The fix that holds is to stop asking the application to enforce the rule and **make the database enforce it**.
+
+## Why "check, then insert" fails
+
+The usual approach looks like this:
+
+```ts
+const clash = await db.query(
+  `SELECT 1 FROM assignments
+   WHERE interpreter_id = $1 AND status = 'accepted'
+     AND starts_at < $3 AND ends_at > $2`,
+  [interpreterId, startsAt, endsAt],
+);
+if (clash.rowCount === 0) {
+  await db.query(`INSERT INTO assignments …`);
+}
+```
+
+Under `READ COMMITTED`, the default isolation level, two transactions can both run the `SELECT`, both see no clash (neither has committed yet), and both insert. You can patch this with `SERIALIZABLE` isolation, advisory locks or a lock on the interpreter row. All of those work, but every one of them depends on **every code path remembering to do it**: the API, the admin console, the bulk import script you write next year.
+
+A constraint can't be forgotten.
+
+## The exclusion constraint
+
+A `UNIQUE` constraint says "no two rows may have *equal* values". An **exclusion constraint** generalizes that to "no two rows may have values for which *this operator* returns true". For bookings, the rule is:
+
+> No two **accepted** rows may have the same `interpreter_id` (`=`) **and** overlapping time ranges (`&&`).
+
+Here's a complete, runnable version:
+
+```sql
+-- Lets a GiST index handle plain equality (=) on scalar columns like interpreter_id.
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
+CREATE TABLE assignments (
+  id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  interpreter_id bigint NOT NULL,
+  booking_id     bigint NOT NULL,
+  status         text NOT NULL CHECK (status IN ('offered','accepted','declined','cancelled')),
+  starts_at      timestamptz NOT NULL,
+  ends_at        timestamptz NOT NULL CHECK (ends_at > starts_at),
+  -- Half-open range [start, end): back-to-back bookings are allowed.
+  during         tstzrange GENERATED ALWAYS AS (tstzrange(starts_at, ends_at, '[)')) STORED,
+
+  CONSTRAINT assignments_no_overlap
+    EXCLUDE USING gist (interpreter_id WITH =, during WITH &&)
+    WHERE (status = 'accepted')
+);
+```
+
+Four details matter.
+
+**1. `btree_gist`.** Range overlap (`&&`) needs a GiST index, but `interpreter_id` is a plain `bigint`. The `btree_gist` extension gives scalar types GiST operator classes, so one index can cover both columns.
+
+**2. A generated `tstzrange` column.** Keep `starts_at` and `ends_at` as ordinary columns. They are easy to read, index and send over an API. Postgres derives `during` from them, so it can never drift out of sync.
+
+**3. Half-open ranges, `'[)'`.** The range includes the start and excludes the end. A 09:00–11:00 booking and an 11:00–12:00 booking don't overlap, which is exactly what a scheduler wants. Get this wrong (`'[]'`) and back-to-back bookings are rejected.
+
+**4. A partial constraint, `WHERE (status = 'accepted')`.** Offers, declines and cancellations can overlap freely. You might offer one interpreter three overlapping jobs and let them pick. The rule only applies to accepted work.
+
+## Proving it
+
+I ran this against a real Postgres engine:
+
+```sql
+INSERT INTO assignments (interpreter_id, booking_id, status, starts_at, ends_at)
+VALUES (42, 1, 'accepted', '2026-12-10 09:00-05', '2026-12-10 11:00-05');  -- ok
+
+INSERT INTO assignments (interpreter_id, booking_id, status, starts_at, ends_at)
+VALUES (42, 3, 'accepted', '2026-12-10 11:00-05', '2026-12-10 12:00-05');  -- ok: back-to-back
+
+INSERT INTO assignments (interpreter_id, booking_id, status, starts_at, ends_at)
+VALUES (42, 4, 'offered',  '2026-12-10 10:00-05', '2026-12-10 12:00-05');  -- ok: only an offer
+
+INSERT INTO assignments (interpreter_id, booking_id, status, starts_at, ends_at)
+VALUES (42, 2, 'accepted', '2026-12-10 10:30-05', '2026-12-10 12:00-05');
+-- ERROR 23P01: conflicting key value violates exclusion constraint "assignments_no_overlap"
+
+UPDATE assignments SET status = 'accepted' WHERE booking_id = 4;
+-- ERROR 23P01: same constraint, so accepting an overlapping offer fails too
+```
+
+The last statement is the important one. The constraint protects **updates** as well as inserts, so "accept this offer" is covered no matter which code path performs it.
+
+Because the check happens inside the index, it is safe under concurrency. If two transactions race to accept overlapping jobs, the second one waits for the first to commit, then fails with `23P01`. No isolation-level tricks are needed.
+
+## Handling the error in your API
+
+A constraint violation should not reach the user as a 500 error. Map SQLSTATE `23P01` (`exclusion_violation`) to a clear conflict response. With RFC 9457 problem details in a TypeScript API:
+
+```ts
+const EXCLUSION_VIOLATION = '23P01';
+
+export async function acceptOffer(tx: Tx, assignmentId: string) {
+  try {
+    await tx.update(assignments).set({ status: 'accepted' }).where(eq(assignments.id, assignmentId));
+  } catch (err) {
+    if (isPgError(err) && err.code === EXCLUSION_VIOLATION && err.constraint === 'assignments_no_overlap') {
+      throw new ConflictProblem({
+        type: 'https://example.com/problems/interpreter-unavailable',
+        title: 'Interpreter is no longer available',
+        detail: 'Another booking was confirmed for this interpreter at an overlapping time.',
+      });
+    }
+    throw err;
+  }
+}
+```
+
+Checking `err.constraint` by name matters. You only want to turn *this* rule into a 409 and let anything unexpected surface as a real error.
+
+## Locking the booking row too
+
+The constraint protects the interpreter's calendar. A second, independent race involves the **booking itself**: two interpreters accepting the same booking, or a coordinator cancelling it while an interpreter accepts. For that, lock the booking row when you change its state:
+
+```sql
+BEGIN;
+SELECT status FROM bookings WHERE id = $1 FOR UPDATE;   -- serialize state changes on this booking
+-- validate the transition in code (offered → confirmed is legal; cancelled → confirmed is not)
+UPDATE assignments SET status = 'accepted' WHERE id = $2; -- constraint guards the interpreter
+UPDATE bookings SET status = 'confirmed' WHERE id = $1;
+INSERT INTO booking_status_history (…) VALUES (…);
+COMMIT;
+```
+
+In Handshape, booking transitions run through an explicit state machine (`draft → requested → matching → offered → confirmed → …`). Illegal transitions are rejected and tested, and every change writes a history row in the same transaction.
+
+## Reuse the pattern everywhere
+
+Once you have the pattern, it fits more than bookings. The same platform uses an identical constraint for interpreter **relay shifts**, applied while a shift is assigned, swap-requested or completed:
+
+```sql
+CONSTRAINT vrs_shifts_no_overlap
+  EXCLUDE USING gist (interpreter_id WITH =, during WITH &&)
+  WHERE (interpreter_id IS NOT NULL AND status IN ('assigned','swap_requested','completed'))
+```
+
+Meeting rooms, equipment rentals, staff rotas, parking spots and hotel rooms are all the same problem: *one resource, no overlapping time*.
+
+## Testing it
+
+Write an integration test against a real Postgres (Testcontainers in CI is ideal) that fires two acceptances **in parallel** on separate connections and asserts that exactly one succeeds:
+
+```ts
+it('never double-books an interpreter under concurrency', async () => {
+  const [a, b] = await Promise.allSettled([
+    acceptOfferOnNewConnection(offerAt('10:00', '12:00')),
+    acceptOfferOnNewConnection(offerAt('11:00', '13:00')),
+  ]);
+  const ok = [a, b].filter((r) => r.status === 'fulfilled');
+  expect(ok).toHaveLength(1);
+});
+```
+
+A unit test with a mocked database can't prove this. Only a real database with real concurrent connections can.
+
+## Summary
+
+- Put "no overlap" rules **in the schema**, not in application code.
+- Use `btree_gist`, a generated `tstzrange` with half-open `'[)'` bounds, and a **partial** `EXCLUDE` constraint.
+- Map `23P01` to a 409 with a helpful message.
+- Lock the parent row (`FOR UPDATE`) for state transitions, and test with real concurrent connections.
+
+The full system around this technique (state machine, outbox and multi-tenant row-level security) is in the [Handshape case study](/projects/handshape/).

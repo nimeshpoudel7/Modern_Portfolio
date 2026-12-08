@@ -1,0 +1,144 @@
+---
+title: 'Handshape: AI-Assisted Sign Language Services Platform'
+seoTitle: 'Handshape: Sign Language Services Platform Case Study'
+description: 'Case study: a bilingual, WCAG 2.2 AA platform for ASL/LSQ interpreting with a human-approved multi-agent Claude coordinator and 416 AI evals in CI.'
+summary: 'One bilingual platform for scheduled ASL/LSQ interpreting, on-demand video interpreting, sign-language translation and relay-shift operations, with a human-approved multi-agent AI coordinator.'
+role: 'Full-stack & AI engineer: architecture, API, front end, AI layer, infrastructure'
+period: '2026'
+categories: ['AI', 'Full-Stack', 'Accessibility', 'Real-time']
+stack: ['TypeScript', 'Next.js 15', 'React 19', 'NestJS', 'Fastify', 'PostgreSQL 16', 'Drizzle ORM', 'pgvector', 'Redis', 'BullMQ', 'LiveKit', 'Stripe', 'Anthropic Claude', 'OpenAI', 'Zod', 'Turborepo', 'Terraform', 'AWS', 'OpenTelemetry', 'Langfuse', 'Vitest', 'Playwright', 'axe-core', 'k6']
+languages: ['TypeScript', 'SQL']
+repoNote: 'Private codebase. Code samples below are excerpts.'
+highlights:
+  - { value: '416', label: 'AI eval cases across 13 features, gating CI' }
+  - { value: '0', label: 'double-bookings: enforced by Postgres, not by hope' }
+  - { value: '30/30', label: 'WCAG 2.2 AA checks (EN/FR, desktop + mobile)' }
+  - { value: '115', label: 'API integration tests on real migrations + RLS' }
+order: 1
+featured: true
+published: 2026-12-08
+---
+
+import Flow from '../../components/Flow.astro';
+
+> **Handshape** is the public name for this project. It was built for the Canadian sign-language services market, so I describe the engineering here without client details or proprietary code.
+
+## The problem
+
+Sign-language services in Canada usually run on several disconnected tools. One system books interpreters, another runs video calls, translation projects live in email threads, and shift schedules for video relay work sit in spreadsheets. Coordinators re-type the same booking request three times. Interpreters get double-booked. Deaf clients, the people the whole service exists for, often get the least accessible software of anyone involved.
+
+The goal was **one platform** for four service lines:
+
+| Service line | What the platform does |
+|---|---|
+| **Scheduled interpreting** | Clients and organizations book ASL or LSQ interpreters in person or remotely. Matching, offers, reminders, timesheets and invoicing. |
+| **Video remote interpreting (VRI)** | An instant video connection to an available interpreter through a live queue and routing, with no scheduling. |
+| **Sign-language translation** | Written English or French becomes recorded signed video: intake, script prep, translator assignment, review rounds, captioned delivery. |
+| **Relay shift operations** | Shift scheduling, swaps, clock in/out and hours exports for interpreters who work video relay shifts. The regulated relay call itself is out of scope. |
+
+It has one identity, one billing system and one admin console for seven roles: Deaf/HoH client, organization booker, interpreter, translator/reviewer, coordinator, finance and admin.
+
+## Architecture
+
+<Flow
+  title="Handshape system architecture"
+  rows={[
+    [{ label: 'Next.js 15 web', sub: 'EN/FR · WCAG 2.2 AA' }],
+    [{ label: 'NestJS API', sub: 'REST /v1 · RBAC guards', accent: true }, { label: 'Realtime gateway', sub: 'presence · VRI queue' }],
+    [{ label: 'PostgreSQL 16', sub: 'RLS · exclusion constraints' }, { label: 'Redis + BullMQ', sub: 'jobs · outbox relay' }, { label: 'LiveKit', sub: 'video rooms, no recording' }],
+    [{ label: 'AI layer', sub: 'Claude primary · OpenAI fallback', accent: true }, { label: 'Workers', sub: 'matching · reminders · FFmpeg' }],
+  ]}
+  caption="A TypeScript monorepo (Turborepo + pnpm): web, API, workers and a realtime gateway sharing Zod contracts."
+/>
+
+Everything is TypeScript in strict mode, in one Turborepo monorepo. A shared `contracts` package holds the Zod schemas, so the web app, the API, the workers and the AI layer all validate against the same types. The API is NestJS on Fastify. It generates an OpenAPI 3.1 spec, and the web app uses a typed client generated from that spec. Background work (matching, reminders, AI jobs, FFmpeg transcoding and the outbox relay) runs on BullMQ workers.
+
+## Key engineering decisions
+
+### 1. The database guarantees zero double-bookings
+
+An interpreter must never hold two overlapping accepted jobs. Application-level checks fail under concurrency: two coordinators can click "confirm" within the same few milliseconds. So the rule lives in PostgreSQL as an **exclusion constraint** on a generated time range:
+
+```sql
+CREATE TABLE booking_assignments (
+  -- …
+  starts_at timestamptz NOT NULL,
+  ends_at   timestamptz NOT NULL,
+  during    tstzrange GENERATED ALWAYS AS (tstzrange(starts_at, ends_at, '[)')) STORED,
+  -- Zero double-bookings: an interpreter can never hold two accepted assignments that overlap.
+  CONSTRAINT booking_assignments_no_overlap
+    EXCLUDE USING gist (interpreter_id WITH =, during WITH &&) WHERE (status = 'accepted')
+);
+```
+
+The same pattern protects relay shifts. Acceptance runs in a transaction with `SELECT … FOR UPDATE`, and if two acceptances race, the database rejects the second one. I wrote up the full technique in [Zero double-bookings in Postgres](/blog/postgres-exclusion-constraints-prevent-double-booking/).
+
+### 2. Multi-tenancy is enforced twice
+
+Hospitals, schools and employers share one database. Repositories filter by `organization_id`, and **row-level security** enforces the same rule a second time inside Postgres, with policies forced even on the table owner. A forgotten `WHERE` clause becomes an empty result, not a data breach. The application connects as a least-privilege role that cannot update or delete audit events.
+
+### 3. Bookings are a state machine, events go through an outbox
+
+A booking moves `draft → requested → matching → offered → confirmed → in_progress → completed → invoiced` (or `cancelled` / `no_show`). Every transition is explicit and tested, and each one is written to a status-history table. Domain events like `booking.confirmed` are written to a **transactional outbox** in the same transaction and relayed by a worker, so a notification is never sent for a change that rolled back. POST endpoints that create bookings, payments or sessions take **idempotency keys**, and errors follow RFC 9457 `problem+json`.
+
+### 4. Video billing starts when both people are in the room
+
+On-demand video interpreting is billed by the minute, so the clock starts only when *both* the client and the interpreter have joined. A 40-second wait for an interpreter is not billed. Each call becomes a timesheet line automatically, reconciled by session ID so a re-import can never duplicate it.
+
+## The AI layer: assist, never replace
+
+The platform's hardest rule is ethical rather than technical: **AI never replaces an interpreter or translator**, and live video or relay media is **never recorded or sent to a model**. One allowlist guard blocks that media at the speech-to-text boundary, and a dedicated test proves the guard holds.
+
+Inside those limits, AI removes a lot of admin work:
+
+- **Smart booking intake:** paste an email, upload a PDF, or record a voicemail, and the model fills in a booking draft. Missing or ambiguous fields are **flagged, never guessed**, and the coordinator confirms.
+- **Matching explanations:** deterministic scoring ranks interpreters first (availability, certification, language, setting, distance, fair rotation, do-not-assign rules). The model only explains the top three and flags risks, such as "legal, over 2 hours: recommend team interpreting".
+- **Translation script prep:** a plain-language draft, a glossary and recording-sized segments, all for a *human Deaf translator* to rework.
+- **Timesheet extraction, help-centre RAG with citations, fatigue and no-show explanations,** and a video-demand forecast (seasonal baseline + Erlang C) with a written summary.
+
+### A pipeline that never returns unvalidated data
+
+Every structured AI call goes through one pipeline: **call → validate with Zod → one repair retry with the validation errors fed back → fall back to the second provider → return a typed `NeedsHuman` result.** Emails and phone numbers are swapped for placeholders before the call and restored afterwards. Health-card numbers, SINs and dates of birth are removed outright.
+
+```ts
+/**
+ * call → validate → one repair retry → fallback provider → NeedsHuman.
+ * Never returns unvalidated data.
+ */
+export async function runPipeline<I, O>(router, prompt, input, opts = {}) {
+  const { text: userMessage, vault, removed } = redact(prompt.render(input));
+  for (const [index, provider] of router.available().entries()) {
+    if (index > 0) t.fellBack = true;
+    const outcome = await attemptWithRepair(provider, prompt, input, userMessage /* … */);
+    if (outcome.ok) return { status: 'ok', data: rehydrate(outcome.data, vault), telemetry: t };
+  }
+  return { status: 'needs_human', data: null, reason: 'a person must complete this step', telemetry: t };
+}
+```
+
+The provider router has a per-provider **circuit breaker**. Every invocation is logged with the prompt version, model, input hash, latency, cost and the human's final decision. Details are in [Reliable LLM structured outputs in production](/blog/llm-structured-outputs-in-production/).
+
+### A multi-agent booking coordinator that only drafts
+
+The most ambitious feature is a coordinator made of four agents: **Intake → Matching → Fallback → Comms**. They call typed, Zod-validated tools inside a loop with a shared **budget** (steps, cost and wall-clock deadline). The run ends with a plan the coordinator can approve, edit or reject. Approval sends offers through the normal booking flow, so the agents never bypass a business rule. When a booking is cancelled, a backfill agent drafts offers for the freed interpreters. I explain the design in [A human-in-the-loop multi-agent coordinator with Claude](/blog/human-in-the-loop-multi-agent-coordinator-claude/).
+
+### Evals that gate every merge
+
+AI changes are tested like code. The eval suite has **416 cases across 13 features**. It covers happy paths, messy input, French and mixed English/French, conflicting information, missing fields and prompt-injection attacks. Graders check schema validity, field-level F1, word error rate for speech-to-text, glossary precision/recall and agent trajectories. Real model responses are **recorded once and replayed in CI**, so every pull request runs the full gate with no API keys and no cost. See [Evals that gate CI](/blog/llm-evals-in-ci-record-replay/).
+
+## Accessibility and bilingual by default
+
+This product serves the Deaf community, so accessibility is the core of the product. Every flow works without audio, and every notification has a text equivalent. Key pages support signed video explainers with captions. The design system supports full keyboard navigation, visible focus, reduced motion and a high-contrast theme, and every colour pair is contrast-tested in CI. English and French ship together, with ASL and LSQ as first-class choices wherever a language is picked. Playwright + axe runs **30/30 accessibility checks** across EN/FR on desktop and mobile. More in [Accessible by default](/blog/wcag-22-accessibility-nextjs-axe-ci/).
+
+## Results
+
+- All four service lines, seven roles and the billing flow are built and wired to the real API and database. There are no mock screens.
+- **Typecheck and lint pass across all 24 workspace packages.** The API has **115 integration tests** against real migrations and row-level security, and the end-to-end suites pass, including the AI assistant screens.
+- **416 AI eval cases** gate CI for every change to the AI layer. In the latest recorded run against Claude Sonnet 5.5, all 12 Claude features produced **100% valid structured output** after the repair step, with **zero safety failures**.
+- Infrastructure is defined in Terraform for AWS `ca-central-1`, so personal data stays in Canada. Observability runs through OpenTelemetry, Sentry and Langfuse.
+
+## What I'd do next
+
+- Raise the multi-agent coordinator's eval score (0.876, the lowest of the 13 features) with the next prompt iteration.
+- Finish the speech-to-text evals: record the missing clips, add French clips, and add de-identified real recordings before launch.
+- Model statutory holidays in after-hours pricing, and wire up geocoding for distance-based matching.

@@ -1,0 +1,156 @@
+---
+title: 'Accessible by Default: WCAG 2.2 AA and EN/FR in Next.js with axe in CI'
+seoTitle: 'WCAG 2.2 AA in Next.js: Accessibility Testing with axe CI'
+description: 'Ship a bilingual Next.js app to WCAG 2.2 AA: contrast-tested design tokens, Playwright + axe on every page in English and French, and keyboard tests.'
+pubDate: 2026-12-08
+tags: ['Accessibility', 'WCAG 2.2', 'Next.js', 'Playwright', 'i18n']
+project: 'handshape'
+tldr: "Make accessibility a build failure, not a backlog item. Unit-test every colour pair in your design tokens against WCAG ratios. Run Playwright + axe (WCAG 2.2 AA tags) on every page in every locale and theme. Add a few keyboard-only tests for skip links, forms and language switching, and assert the html lang attribute. Automated checks catch a lot; keyboard and screen-reader passes catch the rest."
+---
+
+[Handshape](/projects/handshape/) serves Deaf, DeafBlind and Hard of Hearing people, so accessibility is the product itself. It's also bilingual: English and French, with ASL and LSQ as first-class choices. The bar was **WCAG 2.2 AA on every screen, in both languages, in every theme**, enforced by CI rather than good intentions.
+
+This is the setup. It works for any React or Next.js app.
+
+## 1. Design tokens with contrast you can prove
+
+Most contrast bugs come from the theme, not the components. Someone tweaks a grey, and a hundred labels drop below 4.5:1. The fix is to put every colour in **one tokens file** and **unit-test the pairs**.
+
+```ts
+// WCAG 2.x relative luminance and contrast ratio
+function channel(c: number) {
+  const s = c / 255;
+  return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+}
+function luminance(hex: string) {
+  const n = parseInt(hex.replace('#', ''), 16);
+  return 0.2126 * channel((n >> 16) & 255) + 0.7152 * channel((n >> 8) & 255) + 0.0722 * channel(n & 255);
+}
+export function contrast(a: string, b: string) {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+```
+
+Each theme declares which pairs must pass, and at what level: **4.5:1 for text, 3:1 for UI components** such as input borders and focus rings.
+
+```ts
+describe('brand tokens meet WCAG 2.2 AA', () => {
+  for (const mode of ['light', 'dark', 'highContrast'] as const)
+    it(mode, () => {
+      const failing = contrastPairs(theme[mode])                 // [fg, bg, min, label][]
+        .map(([fg, bg, min, label]) => ({ label, ratio: Math.round(contrast(fg, bg) * 100) / 100, min }))
+        .filter((x) => x.ratio < x.min);
+      expect(failing).toEqual([]);                               // the failure message names the exact pair
+    });
+});
+```
+
+In Handshape, the same tokens generate the CSS variables for the **light, dark and high-contrast** themes. A designer can change the brand colours, and the build says immediately whether the change is still accessible.
+
+## 2. axe on every page, every locale, every theme
+
+[axe-core](https://github.com/dequelabs/axe-core) catches a large share of the issues that can be detected automatically: missing labels, bad ARIA, contrast on the rendered page, heading order and landmarks. Wrap it once:
+
+```ts
+import AxeBuilder from '@axe-core/playwright';
+import { expect, type Page } from '@playwright/test';
+
+export async function expectAccessible(page: Page, label: string) {
+  const results = await new AxeBuilder({ page })
+    .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+    .analyze();
+  expect(results.violations.map((v) => `${label}: ${v.id} (${v.nodes.length})`)).toEqual([]);
+}
+```
+
+Then generate tests for **every page × every locale**:
+
+```ts
+for (const locale of ['en', 'fr'] as const) {
+  test.describe(`@a11y public pages (${locale})`, () => {
+    for (const path of ['/', '/auth/sign-in', '/auth/verify', '/bookings', '/help']) {
+      test(`${path} has no WCAG 2.2 AA violations`, async ({ page }) => {
+        await page.goto(`/${locale}${path}`);
+        await expect(page.locator('html')).toHaveAttribute('lang', locale === 'fr' ? 'fr-CA' : 'en-CA');
+        await page.waitForLoadState('networkidle');
+        await expectAccessible(page, `${locale}${path}`);
+      });
+    }
+  });
+}
+```
+
+Why test French separately? **French text is longer.** Buttons wrap, labels truncate, and a layout that passes in English can overlap in French. The `lang` assertion matters too: screen readers choose pronunciation from it, and a French page announced as English is unusable.
+
+Add the **high-contrast theme** and a **mobile viewport** as extra runs (Playwright projects). In Handshape that produced **30/30 passing checks** across EN/FR on desktop and mobile.
+
+## 3. Keyboard tests: what axe can't see
+
+Automated scanners can't tell whether a flow **works** without a mouse. A handful of Playwright tests cover the critical paths:
+
+```ts
+test('skip link moves focus to main content', async ({ page }) => {
+  await page.goto('/en');
+  await page.keyboard.press('Tab');
+  const skip = page.getByRole('link', { name: 'Skip to main content' });
+  await expect(skip).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#main')).toBeFocused();
+});
+
+test('sign-in form is fully operable without a mouse', async ({ page }) => {
+  await page.goto('/en/auth/sign-in');
+  await page.getByLabel(/Email/).focus();
+  await page.keyboard.type('someone@example.org');
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button', { name: 'Email me a sign-in link' })).toBeFocused();
+});
+
+test('language switch keeps the page and changes lang', async ({ page }) => {
+  await page.goto('/en/auth/sign-in');
+  await page.getByRole('link', { name: 'Afficher le site en français' }).first().click();
+  await expect(page).toHaveURL(/\/fr\/auth\/sign-in/);
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Bienvenue');
+});
+```
+
+Notice that the tests find elements **by role and accessible name** (`getByRole`, `getByLabel`). If a test can't find the button by its name, a screen reader user can't either. The test suite becomes an accessibility check in its own right.
+
+The `#main` element needs `tabindex="-1"` so it can receive focus from the skip link. That one-line bug is common.
+
+## 4. Product decisions no tool will make for you
+
+Tests enforce rules; they don't design the product. For a Deaf audience, these mattered most:
+
+- **Every flow works without audio.** There are no voice-only verification steps, and every notification has a text and visual equivalent. Phone calls are never required. Email and SMS cover everything.
+- **A sign-language video component** for explainers: native keyboard-operable controls, a captions track and a text transcript. For many Deaf users, written English or French is a second language.
+- **Plain-language copy** (around grade 6–8) and **reduced-motion** support.
+- **Language is a preference, not a guess.** English or French for the interface, and **ASL or LSQ** for interpreting, chosen and stored explicitly.
+- **No hard-coded strings.** Every label goes through `next-intl`, and a messages test fails CI if a key exists in one language but not the other, so a French user never sees a stray English label.
+
+## 5. Wire it into CI
+
+- Run the axe and keyboard suites on **every pull request**, and fail the build on any violation.
+- Keep the contrast unit tests in the normal unit-test run, because they're fast.
+- Re-run the accessibility tests on a **production build**, not only dev mode. Hydration and CSS ordering can differ.
+
+This portfolio follows the same rule: every page is scanned with axe for WCAG 2.2 AA in CI before it deploys.
+
+## What automation doesn't cover
+
+Automated tools catch the detectable subset. Before a release, still do:
+
+- a **screen-reader pass** (NVDA on Windows, VoiceOver on macOS and iOS) through the main flows;
+- a **zoom to 200–400%** check for reflow;
+- if you can, **testing with real users** from the community you serve. Nothing replaces that.
+
+## Takeaways
+
+1. **Unit-test colour tokens** for contrast. The theme is where contrast breaks.
+2. **axe on every page × locale × theme × viewport**, failing CI.
+3. **Keyboard-only tests** for skip links, forms and language switching, written with `getByRole`.
+4. **Assert `lang`**, and treat missing translations as test failures.
+5. Make the **product decisions** (no audio-only flows, captions, plain language) that tools can't.
+
+The rest of the platform is in the [Handshape case study](/projects/handshape/).

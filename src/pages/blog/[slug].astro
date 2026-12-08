@@ -1,0 +1,107 @@
+---
+import { getCollection, render } from 'astro:content';
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import Breadcrumbs from '../../components/Breadcrumbs.astro';
+import FormattedDate from '../../components/FormattedDate.astro';
+import { SITE } from '../../data/site.js';
+import { graph, breadcrumbSchema, abs, PERSON_ID } from '../../lib/schema';
+
+export async function getStaticPaths() {
+  const posts = await getCollection('blog', ({ data }) => !data.draft);
+  return posts.map((post) => ({ params: { slug: post.id }, props: { post } }));
+}
+
+const { post } = Astro.props;
+const { Content, remarkPluginFrontmatter } = await render(post);
+const d = post.data;
+const path = `/blog/${post.id}/`;
+const project = d.project ? (await getCollection('projects')).find((p) => p.id === d.project) : undefined;
+const crumbs = [
+  { name: 'Home', path: '/' },
+  { name: 'Writing', path: '/blog/' },
+  { name: d.title, path },
+];
+const jsonLd = graph(
+  {
+    '@type': 'BlogPosting',
+    '@id': `${abs(path)}#article`,
+    headline: d.title,
+    description: d.description,
+    url: abs(path),
+    mainEntityOfPage: abs(path),
+    image: abs(`/og/blog/${post.id}.png`),
+    datePublished: d.pubDate.toISOString(),
+    dateModified: (d.updated ?? d.pubDate).toISOString(),
+    author: { '@id': PERSON_ID, '@type': 'Person', name: SITE.name, url: abs('/about/') },
+    publisher: { '@id': PERSON_ID },
+    keywords: d.tags.join(', '),
+    inLanguage: 'en-CA',
+    ...(project ? { about: { '@type': 'CreativeWork', name: project.data.title, url: abs(`/projects/${project.id}/`) } } : {}),
+  },
+  breadcrumbSchema(crumbs),
+);
+void remarkPluginFrontmatter;
+---
+
+<BaseLayout
+  title={d.seoTitle}
+  description={d.description}
+  path={path}
+  ogImage={`/og/blog/${post.id}.png`}
+  type="article"
+  jsonLd={jsonLd}
+  publishedTime={d.pubDate}
+  modifiedTime={d.updated ?? d.pubDate}
+>
+  <article class="section">
+    <div class="prose-width">
+      <Breadcrumbs items={crumbs} />
+      <header>
+        <h1>{d.title}</h1>
+        <p class="muted meta">
+          By <a href="/about/" rel="author">{SITE.name}</a> · <FormattedDate date={d.pubDate} />
+          {d.updated && <> · Updated <FormattedDate date={d.updated} /></>}
+        </p>
+        <ul class="tags" aria-label="Topics">{d.tags.map((t) => <li class="tag">{t}</li>)}</ul>
+      </header>
+      <div class="tldr"><strong>TL;DR</strong> {d.tldr}</div>
+      <div class="prose">
+        <Content />
+      </div>
+
+      <aside class="card author" aria-label="About the author">
+        <img src="/nimesh-poudel.svg" alt="" width="64" height="64" loading="lazy" />
+        <div>
+          <p class="name"><a href="/about/">{SITE.name}</a></p>
+          <p class="muted">
+            {SITE.jobTitle} in {SITE.location.city}. I write about things I have built in production.
+            {project && <>This article comes from <a href={`/projects/${project.id}/`}>{project.data.title}</a>.</>}
+          </p>
+        </div>
+      </aside>
+    </div>
+  </article>
+</BaseLayout>
+
+<style>
+  .meta {
+    font-size: 0.95rem;
+    margin-bottom: 0.75rem;
+  }
+  .author {
+    display: flex;
+    gap: 1rem;
+    align-items: flex-start;
+    margin-top: 3rem;
+  }
+  .author img {
+    border-radius: 14px;
+    flex: none;
+  }
+  .author p {
+    margin: 0 0 0.3rem;
+  }
+  .name {
+    font-weight: 700;
+  }
+</style>

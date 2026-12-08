@@ -1,0 +1,174 @@
+---
+title: 'Reliable LLM Structured Outputs in Production (TypeScript + Zod)'
+seoTitle: 'Reliable LLM Structured Outputs in Production with Zod'
+description: 'A production pipeline for LLM JSON: Zod validation, one repair retry, provider fallback with a circuit breaker, PII redaction and a typed NeedsHuman result.'
+pubDate: 2026-12-08
+tags: ['AI engineering', 'Claude', 'TypeScript', 'Zod', 'Structured outputs']
+project: 'handshape'
+tldr: "Native structured output isn't the finish line. Validate every response with Zod plus domain checks. On failure, send the errors back for one repair attempt, then try a second provider, then return a typed NeedsHuman result. Never return unvalidated data, redact PII before the call, and log every attempt so you can measure valid-first-try, repair and fallback rates."
+---
+
+Getting an LLM to return JSON is easy. Getting it to return **JSON your business can act on**, every time, from messy real-world input, with a plan for when it doesn't, takes more work.
+
+In [Handshape](/projects/handshape/), several features depend on structured AI output. Booking requests arrive as emails, PDFs or voicemails and become a typed `BookingDraft`. Interpreter matches get written explanations. Timesheets become invoice lines. A bad parse there doesn't produce a funny chatbot reply. It produces an interpreter sent to the wrong hospital at the wrong time.
+
+This is the pipeline every one of those features goes through.
+
+## The contract: one function, two outcomes
+
+```ts
+export type PipelineResult<O> =
+  | { status: 'ok'; data: O; telemetry: PipelineTelemetry }
+  | { status: 'needs_human'; data: null; reason: string; telemetry: PipelineTelemetry };
+```
+
+Callers get **validated data** or an explicit **"a person must do this step"**. There is no third state where half-valid data slips through. The TypeScript type forces every caller to handle `needs_human`, so the UI always has a path for it, such as "We couldn't read this request. Please fill in the form."
+
+The flow:
+
+> **redact → call → validate → (one repair retry) → fallback provider → NeedsHuman**
+
+## Step 1: a prompt is a typed, versioned object
+
+Prompts aren't inline strings. Each one is a definition with an ID, a Zod schema and optional domain checks:
+
+```ts
+export interface PromptDefinition<I, O> {
+  feature: AiFeature;
+  /** e.g. "booking_intake@v1": logged with every invocation. */
+  id: string;
+  schema: ZodType<O>;
+  system: string;
+  render(input: I): string;
+  maxTokens: number;
+  /** Domain checks Zod cannot express (e.g. IDs must come from the candidate list). */
+  semanticCheck?(output: O, input: I): string[];
+}
+```
+
+The `id` carries a version (`booking_intake@v1`, `script_prep@v2`). When a prompt changes, the version changes, every logged invocation says which version produced it, and the [eval suite](/blog/llm-evals-in-ci-record-replay/) compares the versions.
+
+`semanticCheck` catches the failures a schema can't. If the model picks an interpreter, the ID must be one of the candidates we sent it. A perfectly valid UUID that we never offered is a hallucination, and the check rejects it.
+
+## Step 2: redact before the model sees anything
+
+```ts
+const { text: userMessage, vault, removed } = redact(prompt.render(input));
+```
+
+The redactor works in two tiers:
+
+- **Contact details the feature needs back** (emails, phone numbers) become stable placeholders like `[EMAIL_1]` and `[PHONE_1]`. They are stored in a vault and **restored after validation**, so the booking draft still contains the right phone number even though the model never saw it.
+- **Identifiers that are never needed** (social insurance numbers, provincial health card numbers, dates of birth) are **removed outright** and never restored.
+
+The counts of removed items go into telemetry, so you can see how much personal data your inputs carry.
+
+## Step 3: use native structured output, then distrust it
+
+Convert the Zod schema to JSON Schema and use the provider's native structured output or tool-use mode. It sharply reduces malformed JSON. It does **not** guarantee:
+
+- business rules (an end time after the start time, IDs from an allowed list);
+- refinements Zod expresses but JSON Schema can't;
+- that the model didn't truncate at `max_tokens` or refuse.
+
+So every response is parsed and validated again:
+
+```ts
+const parsed = prompt.schema.safeParse(restoreNulls(shape, extractJson(text)));
+if (parsed.success) {
+  problems = prompt.semanticCheck?.(parsed.data, input) ?? [];
+  if (problems.length === 0) return { ok: true, data: parsed.data };
+} else {
+  problems = formatZodIssues(parsed.error.issues);
+}
+```
+
+Refusals and truncation are checked explicitly before parsing. A truncated response is never "repaired" into something plausible.
+
+## Step 4: one repair retry, with the errors fed back
+
+If validation fails, the model gets exactly **one** chance to fix its own output, and we tell it precisely what was wrong:
+
+```ts
+req.messages = [
+  ...req.messages,
+  { role: 'assistant', content: text.slice(0, 20_000) },
+  {
+    role: 'user',
+    content:
+      `Your previous JSON did not pass validation:\n- ${problems.join('\n- ')}\n` +
+      'Return the complete corrected JSON object only. Do not guess missing information; ' +
+      'use null with confidence "missing" instead.',
+  },
+];
+```
+
+Two choices here matter.
+
+**Feed back the real errors** (`startsAt: Invalid datetime`, `interpreterId: not in candidate list`), not a generic "try again". Models are good at fixing specific, named problems.
+
+**Explicitly forbid guessing.** The schema gives each extracted field a confidence (`high`, `low` or `missing`). Under pressure to "fix" output, models invent plausible values. The repair prompt tells them to use `null` with confidence `"missing"`. The UI then highlights that field for the coordinator instead of quietly filling in a wrong date.
+
+Why only one retry? In practice, if a second attempt with explicit errors fails, a third rarely succeeds. It only adds latency and cost.
+
+## Step 5: fall back to another provider, behind a circuit breaker
+
+```ts
+for (const [index, provider] of router.available().entries()) {
+  if (index > 0) t.fellBack = true;
+  const outcome = await attemptWithRepair(provider, prompt, input, userMessage /* … */);
+  if (outcome.ok) {
+    router.recordSuccess(provider.name);
+    return { status: 'ok', data: rehydrate(outcome.data, vault), telemetry: t };
+  }
+  if (outcome.providerFailure) router.recordFailure(provider.name);
+}
+return { status: 'needs_human', data: null, reason: '…a person must complete this step', telemetry: t };
+```
+
+Claude is the primary provider and OpenAI the fallback. Both sit behind a small router with a **per-provider circuit breaker**. After 5 consecutive infrastructure failures, a provider is skipped for 30 seconds. After that, one trial request is allowed through (half-open).
+
+```ts
+available(): LlmProvider[] {
+  return this.providers.filter((p) => {
+    const s = this.state.get(p.name)!;
+    if (s.openedAt === null) return true;
+    return this.now() - s.openedAt >= this.breaker.cooldownMs;
+  });
+}
+```
+
+Note the distinction: **only provider failures** (timeouts, 5xx errors, network) trip the breaker. A response that fails *validation* means the provider is up, so it moves to the fallback without counting against the primary's health.
+
+## Step 6: measure everything
+
+Every run produces telemetry:
+
+```ts
+interface PipelineTelemetry {
+  promptId: string; inputHash: string;
+  attempts: number; validFirstTry: boolean; repaired: boolean; fellBack: boolean;
+  provider: string | null; model: string | null;
+  latencyMs: number; inputTokens: number; outputTokens: number; costMicroUsd: number;
+  errors: string[]; redactions: Record<string, number>;
+}
+```
+
+These rows go to an `ai_invocations` table and to Langfuse, together with the **human's final decision** (accepted, edited or rejected). Per feature, that gives you the numbers that actually describe AI quality in production:
+
+- **valid-first-try rate:** how good the prompt is;
+- **repair rate:** how often errors are fixable;
+- **fallback rate:** how healthy the primary provider is;
+- **needs-human rate:** what share of the work still lands on people;
+- **edit rate:** how often people change "valid" output, which is the metric that matters most.
+
+The input is stored as a **hash**, not the text, so logs stay useful for debugging and deduplication without becoming a second copy of personal data.
+
+## What this buys you
+
+- **Safety:** nothing unvalidated reaches the database or a person.
+- **Resilience:** a provider outage degrades to the fallback, then to a manual form, never to a 500 error.
+- **Honesty:** missing information shows up as missing instead of being invented.
+- **Improvement over time:** versioned prompts plus telemetry plus [evals in CI](/blog/llm-evals-in-ci-record-replay/) mean every prompt change shows up as a number.
+
+The same pipeline powers every structured feature in [Handshape](/projects/handshape/). The agents in the [multi-agent coordinator](/blog/human-in-the-loop-multi-agent-coordinator-claude/) reuse its validation and budget ideas.

@@ -1,0 +1,141 @@
+---
+title: 'Building a Human-in-the-Loop Multi-Agent Coordinator with Claude'
+seoTitle: 'Human-in-the-Loop Multi-Agent System with Claude Tool Use'
+description: 'A multi-agent booking coordinator with Claude tool use: Zod-typed tools, a finish tool, a shared step, cost and time budget, traces and human approval.'
+pubDate: 2026-12-08
+tags: ['AI agents', 'Claude', 'Tool use', 'TypeScript', 'Human-in-the-loop']
+project: 'handshape'
+tldr: 'Agents that touch real operations should draft, not act. Give each agent a few Zod-validated tools plus a finish tool whose input is the final schema. Run every agent under one shared budget (steps, cost, deadline), record a trace of every turn, and send the result to a person who can approve, edit or reject. Approval goes through the same code path as a manual action.'
+---
+
+"Let an AI agent handle bookings" sounds great until you picture it emailing a Deaf client the wrong appointment time, or offering one interpreter three overlapping hospital jobs at 2 a.m.
+
+In [Handshape](/projects/handshape/) I built a **multi-agent booking coordinator** that does real work: it reads a request, finds interpreters, plans for the case where nobody fits, and drafts the messages. It works under one hard rule: **agents draft; people decide.** This post covers the design that makes that rule safe.
+
+## The four agents
+
+A coordinator run chains four specialised agents, each with a narrow job:
+
+| Agent | Job | Produces |
+|---|---|---|
+| **Intake** | Understand the request | A structured booking draft, with missing fields flagged |
+| **Matching** | Find the right interpreters | A ranked shortlist with a reason for each |
+| **Fallback** | Plan for "nobody fits" | Options for when no good match exists |
+| **Comms** | Prepare the communication | Draft messages to the client and the interpreters |
+
+Why several agents instead of one big prompt? Each agent gets a **small, specific toolset and system prompt**, which makes it more reliable and much easier to evaluate. You can write 30 eval cases for "does Matching shortlist the right people?" You can't usefully eval "did the mega-agent do everything right?"
+
+Matching doesn't replace the deterministic scorer either. Ranking (availability, certification, language, setting, distance, fair rotation, do-not-assign rules) is plain SQL and TypeScript. The agent calls that scorer as a tool and then **reasons about the results**: team interpreting for long legal jobs, a client's stated preferences, risks worth flagging.
+
+## Tools are typed contracts in both directions
+
+Every tool has a Zod schema for its **input** and its **output**:
+
+```ts
+interface AgentTool<Ctx, I, O> {
+  name: string;
+  description: string;
+  input: ZodType<I>;
+  output: ZodType<O>;
+  run(input: I, ctx: Ctx): Promise<O>;
+  /** One line for the human-readable trace. */
+  summarize(input: I, output: O): string;
+}
+```
+
+The input schema becomes the JSON Schema Claude sees, and it is enforced again when the call arrives. Bad input never reaches `run`. The model gets the exact validation errors back and can correct itself:
+
+```ts
+const parsed = tool.input.safeParse(tu.input);
+if (!parsed.success) {
+  results.push({ toolUseId: tu.id, content: `Invalid input:\n- ${issues(parsed.error).join('\n- ')}`, isError: true });
+  continue;
+}
+const out = await tool.run(parsed.data, ctx);
+const checked = tool.output.parse(out); // our own tools are validated too
+```
+
+Validating **our own tool outputs** sounds paranoid. It's cheap, and it means the model never reasons over malformed data caused by a bug on our side.
+
+Tools also only **read** or **draft**. None of them sends an email, creates an assignment or charges a card. That is the strongest guarantee in the design: the agents have no way to cause side effects.
+
+## Ending a run: the `finish` tool
+
+How do you know an agent is done, and that its answer is well-formed? Each agent gets an extra tool called `finish`, and **its input schema is the agent's output schema**:
+
+```ts
+const tools = [
+  ...agent.tools.map((t) => ({ name: t.name, description: t.description, inputSchema: toJsonSchema(t.input) })),
+  { name: 'finish', description: agent.finishDescription, inputSchema: toJsonSchema(agent.output) },
+];
+```
+
+When the model calls `finish`, the arguments are validated with Zod and the agent's semantic checks, for example "every interpreter ID must come from the search results". If validation fails, the model is told exactly why and asked to call `finish` again. If the model replies in plain prose instead of calling a tool, it gets **one** nudge to keep using tools. A second miss ends the run as `needs_human`.
+
+This turns "parse the agent's final message" into "validate a typed object". It's the same idea as the [structured-output pipeline](/blog/llm-structured-outputs-in-production/), applied to agents.
+
+## A shared budget so nothing runs away
+
+Agent loops can spin: retrying a tool, re-asking the same question, burning tokens. Every run gets one **budget** shared across all four agents:
+
+```ts
+function overBudget(b: RunBudget, now: number): string | null {
+  if (b.steps >= b.maxSteps) return `step limit reached (${b.maxSteps})`;
+  if (b.costMicroUsd >= b.maxCostMicroUsd) return `cost budget reached ($${(b.maxCostMicroUsd / 1e6).toFixed(2)})`;
+  if (now >= b.deadline) return 'time limit reached';
+  return null;
+}
+```
+
+The budget is checked **before every model turn and before every tool call**. Each model call's timeout is clamped to the time left before the deadline. When the budget runs out, the run stops with `budget_exceeded` and a readable reason. The coordinator sees "time limit reached" in the UI, not a spinner that never ends.
+
+Cost is tracked in **micro-dollars** from real token counts and a pricing table, so "this run cost $0.04" is a fact, not an estimate.
+
+## Every step is traced
+
+Each model turn and each tool call appends a step to a trace:
+
+```ts
+trace.push({
+  agent: agent.name, kind: 'tool', tool: tool.name, ok: true,
+  summary: tool.summarize(input, output),     // "Found 6 available ASL interpreters within 25 km"
+  latencyMs, inputTokens, outputTokens, costMicroUsd, invocationId,
+});
+```
+
+Every model call is also written to the `ai_invocations` table (prompt version, model, input hash, tokens, cost, stop reason) and exported to Langfuse. The trace serves two audiences:
+
+- **Coordinators** see a short, human-readable timeline of what the assistant did and why, so they can trust or correct the plan.
+- **Engineers** can replay exactly what happened when a plan was wrong.
+
+## The human decision is the only path to action
+
+A finished run produces a **plan**: the booking draft, a ranked shortlist with explanations, a fallback plan, and drafted messages. In the coordinator console the person can:
+
+- **Approve:** offers go out through the *normal booking flow*, the same code path as a manual offer. The flow includes the state machine, the [database-level double-booking guard](/blog/postgres-exclusion-constraints-prevent-double-booking/), audit events and notifications.
+- **Edit:** change the shortlist or the wording, then approve.
+- **Reject:** with a reason, which feeds back into evaluation.
+- **Let it expire:** plans go stale, so they time out.
+
+Because approval reuses the normal path, the agents **can't bypass a business rule**. Every check a human action goes through, an AI-drafted plan goes through too.
+
+## Reacting to events: the backfill agent
+
+The same loop powers an event-driven agent. When a booking is cancelled, a `booking.cancelled` event (from the transactional outbox) triggers a **backfill agent**. It looks at the freed interpreters' time and drafts offers for other open bookings that could use them. Same rules: draft only, a person approves.
+
+## Testing agents like code
+
+- **Unit tests** drive the loop with a scripted fake model: tool errors, invalid `finish` input, budget exhaustion, the plain-text nudge.
+- **Trajectory evals** check the *path* as well as the result. Did Matching call the availability tool before shortlisting? Did it ever offer an interpreter on the do-not-assign list?
+- **Record and replay** keeps those evals free in CI. I explain how in [Evals that gate CI](/blog/llm-evals-in-ci-record-replay/).
+
+## Takeaways
+
+1. **Narrow agents with narrow tools** beat one general agent, and they can be evaluated.
+2. **Type tools in both directions** with Zod, and return validation errors to the model.
+3. **End with a `finish` tool** whose schema is the output, and validate it with semantic checks.
+4. **One shared budget** across steps, cost and time, checked before every call.
+5. **Trace everything**, for users and for engineers.
+6. **Agents draft; people approve**, through the same code path as a manual action.
+
+See how this fits the rest of the platform in the [Handshape case study](/projects/handshape/).

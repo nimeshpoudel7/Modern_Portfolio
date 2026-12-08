@@ -1,0 +1,66 @@
+---
+import type { CollectionEntry } from 'astro:content';
+interface Props {
+  project: CollectionEntry<'projects'>;
+  headingLevel?: 'h2' | 'h3';
+}
+const { project, headingLevel = 'h3' } = Astro.props;
+const { title, summary, categories, stack } = project.data;
+const Heading = headingLevel;
+---
+
+<article class="card project" data-categories={categories.join(',')}>
+  <ul class="tags" aria-label="Categories">
+    {categories.map((c) => <li class="tag">{c}</li>)}
+  </ul>
+  <Heading class="title">
+    <a href={`/projects/${project.id}/`}>{title}</a>
+  </Heading>
+  <p class="muted">{summary}</p>
+  <p class="stack"><span class="visually-hidden">Stack: </span>{stack.slice(0, 6).join(' · ')}</p>
+</article>
+
+<style>
+  .project {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    transition: border-color 0.15s ease, transform 0.15s ease;
+  }
+  .project:hover {
+    border-color: var(--accent);
+    transform: translateY(-2px);
+  }
+  .title {
+    margin: 0.4rem 0 0;
+    font-size: 1.3rem;
+  }
+  .title a {
+    color: var(--text);
+    text-decoration: none;
+  }
+  .title a::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: var(--radius);
+  }
+  .title a:focus-visible {
+    outline: none;
+  }
+  .project:has(.title a:focus-visible) {
+    outline: 3px solid var(--accent);
+    outline-offset: 3px;
+  }
+  p {
+    margin: 0;
+  }
+  .stack {
+    margin-top: auto;
+    padding-top: 0.6rem;
+    font-size: 0.85rem;
+    font-family: var(--mono);
+    color: var(--muted);
+  }
+</style>

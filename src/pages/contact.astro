@@ -1,0 +1,86 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import Breadcrumbs from '../components/Breadcrumbs.astro';
+import { SITE } from '../data/site.js';
+import { graph, breadcrumbSchema, abs, PERSON_ID } from '../lib/schema';
+
+const crumbs = [
+  { name: 'Home', path: '/' },
+  { name: 'Contact', path: '/contact/' },
+];
+const jsonLd = graph({ '@type': 'ContactPage', url: abs('/contact/'), name: `Contact ${SITE.name}`, about: { '@id': PERSON_ID } }, breadcrumbSchema(crumbs));
+---
+
+<BaseLayout
+  title="Contact Nimesh Poudel: Full-Stack & AI Engineer"
+  description="Contact Nimesh Poudel, Full-Stack & AI Engineer in Toronto, about full-time roles, contracts, or AI and web platform projects. I reply by email."
+  path="/contact/"
+  ogImage="/og/contact.png"
+  jsonLd={jsonLd}
+>
+  <section class="section">
+    <div class="prose-width">
+      <Breadcrumbs items={crumbs} />
+      <h1>Let's talk</h1>
+      <p class="lead">
+        I'm happy to talk about full-stack and AI engineering roles in Toronto or remote, and about web platforms or production AI features you're building.
+        Email is the fastest way to reach me.
+      </p>
+
+      <div class="grid grid-2 options">
+        <a class="card option" href={`mailto:${SITE.email}?subject=Hello%20Nimesh`}>
+          <span class="label">Email</span>
+          <span class="value">{SITE.email}</span>
+        </a>
+        <a class="card option" href={SITE.social.linkedin} rel="me">
+          <span class="label">LinkedIn</span>
+          <span class="value">linkedin.com/in/nimesh-poudel</span>
+        </a>
+        <a class="card option" href={SITE.social.github} rel="me">
+          <span class="label">GitHub</span>
+          <span class="value">github.com/nimeshpoudel7</span>
+        </a>
+        <a class="card option" href="/cv/">
+          <span class="label">CV</span>
+          <span class="value">View or save as PDF</span>
+        </a>
+      </div>
+
+      <h2>What helps me reply quickly</h2>
+      <ul>
+        <li>The role or project in a sentence or two</li>
+        <li>Stack and timeline, if you know them</li>
+        <li>For roles: location or remote, and the team I'd join</li>
+      </ul>
+      <p class="muted">Based in {SITE.location.city}, {SITE.location.region} (Eastern Time).</p>
+    </div>
+  </section>
+</BaseLayout>
+
+<style>
+  .options {
+    margin: 2rem 0;
+  }
+  .option {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    text-decoration: none;
+    color: var(--text);
+  }
+  .option:hover {
+    border-color: var(--accent);
+    color: var(--text);
+  }
+  .label {
+    font-size: 0.8rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--accent);
+  }
+  .value {
+    font-weight: 650;
+    overflow-wrap: anywhere;
+  }
+</style>

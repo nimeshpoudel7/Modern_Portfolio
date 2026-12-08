@@ -1,0 +1,108 @@
+---
+title: 'Stockbot: Real-Time Stock Alert Engine'
+seoTitle: 'Stockbot: Real-Time Stock Alert Bot in Python'
+description: 'Case study: a Python real-time stock alert bot using Alpaca and Finnhub WebSockets, a persisted alert state machine, ntfy push and a FastAPI dashboard.'
+summary: 'A self-hosted real-time alert engine for US stocks: tick-by-tick WebSocket data, 14 alert types on a persisted state machine, phone push via ntfy, a FastAPI dashboard, backtests, and Claude as an explainer.'
+role: 'Sole developer: design, engine, dashboard, tests'
+period: '2026'
+categories: ['Real-time', 'AI', 'Full-Stack']
+stack: ['Python', 'asyncio', 'WebSockets', 'Alpaca API', 'Finnhub API', 'FastAPI', 'SQLite', 'scikit-learn', 'ntfy', 'Anthropic Claude', 'systemd', 'pytest']
+languages: ['Python', 'JavaScript']
+repo: 'https://github.com/nimeshpoudel7/stockbot'
+highlights:
+  - { value: '14', label: 'alert types, tick or bar-close evaluated' }
+  - { value: '39', label: 'symbols streamed live on free data tiers' }
+  - { value: '460+', label: 'automated tests' }
+  - { value: '$0', label: 'monthly cost: free APIs, self-hosted' }
+order: 3
+featured: true
+published: 2026-12-08
+---
+
+import Flow from '../../components/Flow.astro';
+
+> **Not financial advice.** Stockbot sends information, not buy or sell recommendations, and it never places trades.
+
+## The problem
+
+Retail alert tools are either delayed, paywalled, or spammy: an alert fires, the price wobbles around the line, and your phone buzzes twenty times. I wanted my own alert system that:
+
+- reacts to **real-time trades**, not 15-minute-delayed quotes;
+- **never fires twice** for the same event, even across restarts;
+- pushes to my phone with **no Telegram bot, no accounts and no monthly fee**;
+- explains *why* something triggered in plain English.
+
+## Architecture
+
+<Flow
+  title="Stockbot data flow"
+  rows={[
+    [{ label: 'Alpaca IEX WebSocket', sub: 'real-time trades · 30 symbols' }, { label: 'Finnhub WebSocket', sub: 'overflow · symbols 31–39' }],
+    [{ label: 'FeedManager', sub: 'provider abstraction · warm-up' }],
+    [{ label: 'AlertEngine', sub: 'ARMED → TRIGGERED → COOLDOWN', accent: true }],
+    [{ label: 'ntfy push', sub: 'phone alerts' }, { label: 'SQLite', sub: 'state · events · cache' }, { label: 'FastAPI dashboard', sub: 'CRUD · charts · backtests' }],
+  ]}
+  caption="Ticks flow from two WebSocket providers through one feed manager into a persisted alert state machine."
+/>
+
+A `FeedManager` spreads symbols across providers. Alpaca's free plan streams real-time IEX trades for up to 30 symbols, and a free Finnhub key covers symbols 31 to 39. On start-up it backfills 1-minute and daily bars so indicators are warm before the first tick arrives. An hourly asyncio task polls company events (splits, buybacks, news spikes, earnings), and a daily task refreshes the market regime.
+
+## The core: a persisted alert state machine
+
+Every alert runs on a small state machine, and its state lives in SQLite, so **a restart never re-fires an old alert**:
+
+```
+ARMED → TRIGGERED → COOLDOWN → ARMED
+                       ↘ EXPIRED  (one-time alerts, or past expires_at)
+```
+
+- **TRIGGERED is transient.** On fire, the engine pushes a notification, records the event, and moves the alert to COOLDOWN (or EXPIRED for one-time alerts).
+- **Re-arming needs two things:** the cooldown has elapsed (15 minutes by default) **and** the price has moved back past the trigger by a hysteresis band (0.5% by default). This is what kills the "price hugging the line" spam.
+- **Dedupe:** an alert never fires twice in the same trigger minute.
+
+```python
+def _rearm_ok(self, alert, state, symbol, price):
+    """Hysteresis: price must move back past the trigger before re-arm."""
+    h = alert.get("hysteresis_pct", 0.005) or 0.0
+    ref = state.get("rearm_ref")
+    if alert["type"] == "price_above" and ref:
+        return price <= ref * (1 - h)
+    if alert["type"] == "price_below" and ref:
+        return price >= ref * (1 + h)
+    # Indicator alerts: re-arm once the condition is no longer true.
+    fired, _ = self._check(alert, symbol, price, None, None)
+    return not fired
+```
+
+## 14 alert types
+
+Price above/below, day % change and 52-week high/low are checked on **every tick**. RSI(14) crosses, volume spikes, SMA(20/50) crosses, Bollinger breaks and squeezes, Fibonacci retracement crosses and ATR stops are checked on **bar close**. Each alert can target the 1-minute, 5-minute, 15-minute or 1-hour timeframe, and the engine aggregates 1-minute bars internally. Event alerts (split or buyback announcements, news spikes, "sell-the-news" after an earnings beat) come from the hourly poller.
+
+Any alert can be **regime-gated**, for example to fire only in a bull market. The regime comes from SPY against its 200-day moving average and 20-day slope. If the regime is unknown, the alert fails open, so a data problem never silences an alert.
+
+## Built to stay on free tiers
+
+The rate limits shaped the design. Fundamentals (Piotroski F-Score, Altman Z-Score and a simplified DCF) are cached in SQLite for 24 hours, so loading the dashboard costs zero API calls. Event polling runs only for symbols that have an armed event alert, at most once per day per data type. As a result the bot stays at **about 50 Finnhub calls a day** against a limit of about 60 per minute. It runs under systemd with automatic restarts.
+
+## Analysis on top: scanner, backtests and honest predictions
+
+- **A whole-market scanner** runs every weekday at 8:00 AM ET. It screens every tradable US stock through a liquidity filter, a technical screen and a fundamental overlay, then pushes the top 6 buy setups and top 6 sell setups. It decides nothing; I decide.
+- **Backtests** test each rule type on a year of daily bars: how often a +5% move came before a −3% one. A same-bar touch counts as stop-first, which is the pessimistic choice.
+- **Experimental predictions** use a gradient-boosting classifier with **walk-forward validation**. The dashboard shows the hit rate beside every probability, so you can see how unreliable a prediction is. Predictions are never pushed to the phone.
+
+## Claude as an explainer, not an oracle
+
+Claude adds an "Ask Claude" chat and plain-English summaries to the dashboard. Every prompt is grounded in data the bot has **already computed**: scanner scores, levels, sentiment and the scorecard. Claude is told to say "not in the data I was given" rather than invent a price, a headline or a reason. It never predicts prices. Everything works without an API key.
+
+## Results
+
+- About 15,000 lines of Python with **460+ automated tests** covering the engine, indicators, fundamentals, scanner, dashboard and the Claude layer.
+- Real-time alerts reach my phone within moments of the trade, with no duplicate fires across restarts.
+- Running cost is zero: free market-data tiers, ntfy, SQLite and one small server.
+
+Read the engineering write-up: [A real-time stock alert bot with Alpaca, Finnhub and ntfy](/blog/real-time-stock-alert-bot-python-websockets/).
+
+## What I'd do next
+
+- Add a paid consolidated (SIP) feed option for users who need the full market tape rather than one exchange's view.
+- Add real-time support for Canadian (TSX) stocks, which free data tiers don't offer today.

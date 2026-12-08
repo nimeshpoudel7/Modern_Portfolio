@@ -1,0 +1,157 @@
+---
+import { getCollection } from 'astro:content';
+import BaseLayout from '../layouts/BaseLayout.astro';
+import ProjectCard from '../components/ProjectCard.astro';
+import PostCard from '../components/PostCard.astro';
+import { SITE } from '../data/site.js';
+import { graph, personSchema, websiteSchema, PERSON_ID, abs } from '../lib/schema';
+
+const projects = (await getCollection('projects')).sort((a, b) => a.data.order - b.data.order);
+const featured = projects.filter((p) => p.data.featured);
+const posts = (await getCollection('blog', ({ data }) => !data.draft)).sort((a, b) => b.data.pubDate.valueOf() - a.data.pubDate.valueOf()).slice(0, 4);
+
+const jsonLd = graph(personSchema(), websiteSchema(), {
+  '@type': 'ProfilePage',
+  '@id': `${SITE.url}/#profile`,
+  url: abs('/'),
+  name: `${SITE.name}: ${SITE.jobTitle}`,
+  mainEntity: { '@id': PERSON_ID },
+  isPartOf: { '@id': `${SITE.url}/#website` },
+});
+
+const pillars = [
+  {
+    title: 'AI that is safe to ship',
+    body: 'Structured outputs validated with schemas, repair retries, provider fallback, PII redaction, evals that gate CI, and a human approving anything that affects a person.',
+  },
+  {
+    title: 'Back ends that do not double-book',
+    body: 'PostgreSQL done properly: exclusion constraints, row-level security, state machines, transactional outboxes and idempotent webhooks.',
+  },
+  {
+    title: 'Accessible by default',
+    body: 'WCAG 2.2 AA checked in CI, keyboard-first flows, English and French from day one. I have built software for Deaf and Hard of Hearing users.',
+  },
+];
+---
+
+<BaseLayout
+  title={`${SITE.name} | ${SITE.jobTitle} in Toronto`}
+  description="Nimesh Poudel is a Full-Stack & AI Engineer in Toronto. Case studies on AI agents, Claude structured outputs, PostgreSQL and accessible web platforms."
+  path="/"
+  ogImage="/og/home.png"
+  type="profile"
+  jsonLd={jsonLd}
+>
+  <section class="hero">
+    <div class="container hero-grid">
+      <div>
+        <p class="eyebrow">{SITE.jobTitle} · {SITE.location.city}, {SITE.location.country}</p>
+        <h1>Hi, I'm Nimesh Poudel. I build production web platforms and the AI inside them.</h1>
+        <p class="lead">
+          I'm a full-stack engineer working in TypeScript and Python. My recent work includes a bilingual sign-language services platform with a
+          human-approved multi-agent AI coordinator, a peer-to-peer lending platform with explainable risk scoring, and a real-time stock alert engine.
+        </p>
+        <div class="btn-row">
+          <a class="btn btn-primary" href="/projects/">See case studies</a>
+          <a class="btn btn-ghost" href="/contact/">Get in touch</a>
+          <a class="btn btn-ghost" href={SITE.social.github} rel="me">GitHub</a>
+        </div>
+      </div>
+      <img class="portrait" src="/nimesh-poudel.svg" alt="" width="280" height="280" loading="eager" />
+    </div>
+  </section>
+
+  <section class="section section-soft" aria-labelledby="work">
+    <div class="container">
+      <p class="eyebrow">Selected work</p>
+      <h2 id="work">Projects with real engineering depth</h2>
+      <p class="lead">Each case study explains the problem, the architecture, the trade-offs, and what the tests prove.</p>
+      <div class="grid grid-2 cards">
+        {featured.map((p) => <ProjectCard project={p} />)}
+      </div>
+      <p><a href="/projects/">All projects →</a></p>
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="how">
+    <div class="container">
+      <p class="eyebrow">How I work</p>
+      <h2 id="how">Engineering principles I don't compromise on</h2>
+      <div class="grid grid-3">
+        {
+          pillars.map((p) => (
+            <div class="card">
+              <h3>{p.title}</h3>
+              <p class="muted">{p.body}</p>
+            </div>
+          ))
+        }
+      </div>
+    </div>
+  </section>
+
+  <section class="section section-soft" aria-labelledby="writing">
+    <div class="container narrow">
+      <p class="eyebrow">Writing</p>
+      <h2 id="writing">Latest articles</h2>
+      <div>
+        {posts.map((p) => <PostCard post={p} />)}
+      </div>
+      <p><a href="/blog/">All articles →</a></p>
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="cta">
+    <div class="container cta card">
+      <h2 id="cta">Hiring a full-stack or AI engineer in Toronto or remote?</h2>
+      <p class="lead">I'm happy to talk about roles, contracts, or a technical problem you are stuck on.</p>
+      <div class="btn-row">
+        <a class="btn btn-primary" href={`mailto:${SITE.email}`}>Email me</a>
+        <a class="btn btn-ghost" href={SITE.social.linkedin} rel="me">Connect on LinkedIn</a>
+        <a class="btn btn-ghost" href="/cv/">View CV</a>
+      </div>
+    </div>
+  </section>
+</BaseLayout>
+
+<style>
+  .hero {
+    padding-block: clamp(3rem, 8vw, 6.5rem) clamp(2.5rem, 6vw, 4.5rem);
+  }
+  .hero-grid {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 3rem;
+    align-items: center;
+  }
+  .hero h1 {
+    max-width: 18em;
+  }
+  .hero .lead {
+    margin-bottom: 1.75rem;
+  }
+  .portrait {
+    width: clamp(160px, 22vw, 280px);
+    border-radius: 28px;
+    box-shadow: var(--shadow);
+  }
+  .cards {
+    margin-block: 1.75rem 1.25rem;
+  }
+  .narrow {
+    max-width: 52rem;
+  }
+  .cta {
+    padding: clamp(1.75rem, 4vw, 3rem);
+    text-align: left;
+  }
+  @media (max-width: 760px) {
+    .hero-grid {
+      grid-template-columns: 1fr;
+    }
+    .portrait {
+      display: none;
+    }
+  }
+</style>

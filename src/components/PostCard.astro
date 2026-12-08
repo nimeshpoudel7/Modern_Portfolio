@@ -1,0 +1,42 @@
+---
+import type { CollectionEntry } from 'astro:content';
+import FormattedDate from './FormattedDate.astro';
+interface Props {
+  post: CollectionEntry<'blog'>;
+  headingLevel?: 'h2' | 'h3';
+}
+const { post, headingLevel = 'h3' } = Astro.props;
+const Heading = headingLevel;
+---
+
+<article class="post">
+  <p class="meta muted"><FormattedDate date={post.data.pubDate} /> · {post.data.tags.slice(0, 3).join(', ')}</p>
+  <Heading class="title"><a href={`/blog/${post.id}/`}>{post.data.title}</a></Heading>
+  <p class="muted">{post.data.description}</p>
+</article>
+
+<style>
+  .post {
+    padding-block: 1.25rem;
+    border-bottom: 1px solid var(--border);
+  }
+  .meta {
+    font-size: 0.85rem;
+    margin: 0 0 0.3rem;
+  }
+  .title {
+    font-size: 1.25rem;
+    margin: 0 0 0.4rem;
+  }
+  .title a {
+    color: var(--text);
+    text-decoration: none;
+  }
+  .title a:hover {
+    color: var(--accent);
+    text-decoration: underline;
+  }
+  p:last-child {
+    margin: 0;
+  }
+</style>

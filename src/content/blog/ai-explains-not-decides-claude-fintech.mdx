@@ -1,0 +1,185 @@
+---
+title: 'Let the AI Explain, Not Decide: Claude in a Django Fintech App'
+seoTitle: 'Claude in a Django Fintech App: AI Explains, Not Decides'
+description: 'Safe LLM patterns for a lending app: one AI client, JSON-schema output, redaction, re-validated filters, guard rules and offline fallbacks.'
+pubDate: 2026-12-08
+tags: ['AI engineering', 'Claude', 'Django', 'Python', 'Fintech']
+project: 'enhancefund'
+tldr: "In regulated or money-moving apps, split the work: deterministic Python computes scores and makes decisions, and the LLM extracts, labels, turns text into filters and writes explanations. Put every model call behind one module with structured output, redaction and typed errors. Re-validate everything the model returns, wrap its suggestions in guard rules it can't override, and give every feature a no-key fallback so tests and outages are boring."
+---
+
+When I added AI to [EnhanceFund](/projects/enhancefund/), a peer-to-peer lending platform, I started from one rule:
+
+> **Python does the maths and makes decisions. The model reads, labels, converts text into filters and writes explanations.**
+
+Lending decisions must be explainable, repeatable and auditable. "The model felt like tier B today" is none of those. Within that rule, though, Claude removes a lot of friction for borrowers, investors and staff. These are the patterns that made five features safe to ship.
+
+## Pattern 1: one door to the model
+
+Every AI feature goes through a single module, `ai_service.py`. Nothing else imports the Anthropic SDK.
+
+```python
+def ask_json(system, content, schema, max_tokens=4000, effort="low"):
+    """Return a dict that matches `schema` (JSON-schema structured output)."""
+    text = _call(system, content, max_tokens,
+                 output_format={"type": "json_schema", "schema": schema}, effort=effort)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise AIServiceError("AI returned invalid JSON") from exc
+
+def ask_text(system, content, max_tokens=800, effort="low"):
+    """Return plain text from the model."""
+    return _call(system, content, max_tokens, effort=effort)
+```
+
+Inside `_call`, the module:
+
+- **streams** the response, so long statement extractions don't hit HTTP timeouts;
+- maps SDK exceptions to one `AIServiceError` with a human-readable message (invalid key, rate limit, service error, unreachable);
+- treats `stop_reason == "refusal"` and `"max_tokens"` as **errors**, never as partial answers;
+- reads the model name from settings, so switching models is a config change.
+
+With one door, adding redaction, logging or a fallback provider later is a change to **one file**.
+
+## Pattern 2: the model sees only what it's allowed to see
+
+A separate module, `ai_context.py`, builds the facts each feature may send: KYC status, loan summaries, EMIs and wallet balance. These come from plain ORM queries as small dictionaries. Account numbers, passwords and secrets never enter them.
+
+Free text, like a bank statement, still goes through **redaction** before any call:
+
+```python
+_LONG_NUMBER = re.compile(r"\b\d[\d\s-]{7,}\d\b")
+
+def redact(text):
+    """Mask account-number-like sequences, keeping the last 4 digits."""
+    def _mask(m):
+        digits = re.sub(r"\D", "", m.group(0))
+        return m.group(0) if len(digits) < 8 else "****" + digits[-4:]
+    return _LONG_NUMBER.sub(_mask, text or "")
+```
+
+Data minimization is the cheapest privacy control there is. The model can't leak what it never received.
+
+## Pattern 3: extraction by AI, scoring by rules
+
+Borrowers upload a PDF bank statement. Reading arbitrary bank layouts is exactly what models are good at. Deciding creditworthiness is exactly what they shouldn't do.
+
+1. **Claude extracts** transactions and categories into a strict JSON schema, for any bank.
+2. **Python computes** the metrics: verified monthly income, income regularity, debt-to-income, bounced payments, overdrafts, gambling share, savings buffer.
+3. **Python checks** for fraud signals: does opening balance plus transactions equal the closing balance? Does the name match KYC? Was the PDF edited?
+4. **Fixed rules score** it: each factor adds points with a human-readable reason, the 0–100 score maps to tiers A–E, and the tier [sets the interest rate](/blog/risk-based-loan-pricing-python-django/).
+5. **Claude explains** the result in 3–4 lines for investors.
+
+```python
+dti = metrics["debt_to_income"]
+if dti is not None:
+    if dti > 0.5:
+        add("high_dti", "Very high debt-to-income", 25, f"{dti:.0%} of income already goes to debt payments.")
+    elif dti > 0.36:
+        add("high_dti", "High debt-to-income", 15, f"{dti:.0%} of income already goes to debt payments.")
+```
+
+The same statement always produces the same score, and every point has a reason a person can read. The AI's contribution, getting clean transactions out of a messy PDF, is also checkable: the balance reconciliation catches extraction mistakes.
+
+## Pattern 4: text to filters, never text to SQL
+
+Investors can type a search like *"low-risk loans under a year paying more than 10%"*. Claude returns a filter object that matches a JSON schema. Then **every value is validated again in Python** before it reaches the ORM:
+
+```python
+def normalize_filters(raw):
+    """Validate whatever came back so the ORM only ever receives safe values."""
+    raw = raw or {}
+    return {
+        "risk_tiers": sorted({t for t in raw.get("risk_tiers") or [] if t in TIERS}),
+        "term_max": _clean_number(raw.get("term_max"), 0, 600),
+        "rate_min": _clean_number(raw.get("rate_min"), 0, 100),
+        "purpose_keywords": [str(k).strip().lower()[:30] for k in raw.get("purpose_keywords") or [] if str(k).strip()][:5],
+        "only_open": raw.get("only_open", True) is not False,
+        "sort_by": raw.get("sort_by") if raw.get("sort_by") in SORTS else "best_match",
+        # …
+    }
+```
+
+Allow-lists for enums, clamped ranges for numbers, length limits for keywords and a safe default sort. Even a perfectly crafted prompt injection can only produce a valid search. **The model never writes SQL**, and it never names a database column that isn't on the allow-list.
+
+## Pattern 5: guard rules the model cannot override
+
+Staff get an AI summary of each loan application: a paragraph, key points, concerns and a **suggested decision**. Suggestions are where you have to be careful, so the model's output passes through a guard:
+
+```python
+def guard_recommendation(recommendation, facts):
+    """Business rules the AI cannot override."""
+    risk = facts["borrower"].get("latest_risk_analysis") or {}
+    if facts["borrower"].get("kyc_status") != "verified" and recommendation == "approve":
+        return "review"
+    if (risk.get("flags") or risk.get("needs_review")) and recommendation == "approve":
+        return "review"
+    if not risk and recommendation == "approve":
+        return "review"
+    return recommendation
+```
+
+No verified identity, a flagged statement, or no risk analysis at all means the model can never suggest "approve". The guard is ten lines of plain Python and has its own tests. Prompt wording can't change it.
+
+## Pattern 6: every feature works without the model
+
+Each feature has a **no-key fallback**:
+
+| Feature | Fallback |
+|---|---|
+| Statement extraction | Regex parsers for Scotiabank and RBC statements + keyword categories |
+| Investor note | A template built from the computed factors |
+| Loan search | A rule-based parser for common phrases ("low risk", "under 12 months") |
+| Support chatbot | Keyword rules that answer common account questions (next EMI, wallet balance, KYC status) from the user's own data |
+| Staff summary | A template summary built from the facts |
+| Plain-English analytics | A rule parser that maps questions to the 14 built-in reports |
+
+When the key is missing, the provider is down, or `AIServiceError` is raised, the feature degrades instead of breaking:
+
+```python
+def interpret_query(query):
+    if ai_service.is_configured():
+        try:
+            raw = ai_service.ask_json(SEARCH_SYSTEM, query, FILTER_SCHEMA, max_tokens=2000)
+            return normalize_filters(raw), raw.get("summary") or "", "ai"
+        except AIServiceError as exc:
+            logger.warning("AI search failed, using rule parser: %s", exc)
+    return normalize_filters(parse_query_rules(query)), "", "rules"
+```
+
+The response says which path answered (`"ai"` or `"rules"`), so the UI and the logs stay honest.
+
+## Pattern 7: tests that never call the model
+
+Two context managers make AI behaviour testable, deterministic and free:
+
+```python
+@contextmanager
+def ai_enabled(json_reply=None, text_reply="AI text"):
+    """Pretend an API key is set and stub the two AI entry points."""
+    with mock.patch.dict("os.environ", {"ANTHROPIC_API_KEY": "test-key"}), \
+         mock.patch("enhancefund.ai_service.ask_json", return_value=json_reply) as ask_json, \
+         mock.patch("enhancefund.ai_service.ask_text", return_value=text_reply) as ask_text:
+        yield ask_json, ask_text
+
+@contextmanager
+def ai_disabled():
+    with mock.patch.dict("os.environ", {"ANTHROPIC_API_KEY": ""}):
+        yield
+```
+
+Because there is one door, there are only two functions to mock. Tests cover the AI path with hostile replies ("approve" for an unverified borrower, out-of-range filters) and the no-key path. The guard rules and validators get exercised on every run, offline.
+
+For larger systems you'll also want recorded-response **evals**. I cover that in [Evals that gate CI](/blog/llm-evals-in-ci-record-replay/).
+
+## Takeaways
+
+1. **Decide with code, explain with the model.**
+2. **One door** to the model: structured output, typed errors, streaming.
+3. **Minimize and redact** what the model sees.
+4. **Re-validate everything** the model returns. Text becomes filters, never SQL.
+5. **Guard rules** the model can't override, with their own tests.
+6. **A fallback for every feature**, and tests that never call the model.
+
+See the whole platform in the [EnhanceFund case study](/projects/enhancefund/).

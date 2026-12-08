@@ -1,0 +1,135 @@
+---
+import { getCollection } from 'astro:content';
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import ProjectCard from '../../components/ProjectCard.astro';
+import Breadcrumbs from '../../components/Breadcrumbs.astro';
+import { graph, breadcrumbSchema, abs, PERSON_ID } from '../../lib/schema';
+
+const projects = (await getCollection('projects')).sort((a, b) => a.data.order - b.data.order);
+const categories = [...new Set(projects.flatMap((p) => p.data.categories))];
+const crumbs = [
+  { name: 'Home', path: '/' },
+  { name: 'Projects', path: '/projects/' },
+];
+
+const smaller = [
+  {
+    name: 'job-application-tracker',
+    note: 'Python automation (BeautifulSoup, pandas) that scrapes job postings into a tracked Excel sheet, with Power Automate deadline reminders.',
+    url: 'https://github.com/nimeshpoudel7/job-application-tracker',
+  },
+  { name: 'RN-vidhalaya', note: 'React Native + Expo mobile app in TypeScript.', url: 'https://github.com/nimeshpoudel7/RN-vidhalaya' },
+  { name: 'FE-TEM', note: 'React front-end project.', url: 'https://github.com/nimeshpoudel7/FE-TEM' },
+  { name: 'telegram-mini-app', note: 'A Telegram Mini App experiment.', url: 'https://github.com/nimeshpoudel7/telegram-mini-app' },
+  { name: 'devopsassign1', note: 'Team Git workflow demo: branching, reviews and collaboration on a static site.', url: 'https://github.com/nimeshpoudel7/devopsassign1' },
+];
+
+const jsonLd = graph(breadcrumbSchema(crumbs), {
+  '@type': 'CollectionPage',
+  name: 'Projects by Nimesh Poudel',
+  url: abs('/projects/'),
+  author: { '@id': PERSON_ID },
+  hasPart: projects.map((p) => ({ '@type': 'CreativeWork', name: p.data.title, url: abs(`/projects/${p.id}/`) })),
+});
+---
+
+<BaseLayout
+  title="Projects & Case Studies: Nimesh Poudel"
+  description="Case studies by Nimesh Poudel: an AI-assisted sign-language services platform, a P2P lending platform, a real-time stock alert bot, and more."
+  path="/projects/"
+  ogImage="/og/projects.png"
+  jsonLd={jsonLd}
+>
+  <section class="section">
+    <div class="container">
+      <Breadcrumbs items={crumbs} />
+      <h1>Projects & case studies</h1>
+      <p class="lead">Deep write-ups of what I built, why I made each decision, and what the tests prove. Filter by area:</p>
+
+      <div class="filters no-print" role="group" aria-label="Filter projects by category">
+        <button type="button" data-filter="all" aria-pressed="true">All</button>
+        {
+          categories.map((c) => (
+            <button type="button" data-filter={c} aria-pressed="false">
+              {c}
+            </button>
+          ))
+        }
+      </div>
+      <p class="visually-hidden" aria-live="polite" data-filter-status></p>
+
+      <div class="grid grid-2" data-project-grid>
+        {projects.map((p) => <ProjectCard project={p} headingLevel="h2" />)}
+      </div>
+
+      <h2 class="more">Smaller projects & experiments</h2>
+      <ul class="small-list">
+        {
+          smaller.map((s) => (
+            <li>
+              <a href={s.url}>{s.name}</a>
+              <span class="muted"> {s.note}</span>
+            </li>
+          ))
+        }
+      </ul>
+    </div>
+  </section>
+</BaseLayout>
+
+<script>
+  const buttons = document.querySelectorAll<HTMLButtonElement>('[data-filter]');
+  const cards = document.querySelectorAll<HTMLElement>('[data-project-grid] > [data-categories]');
+  const status = document.querySelector('[data-filter-status]');
+  buttons.forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const f = btn.dataset.filter!;
+      buttons.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+      let shown = 0;
+      cards.forEach((card) => {
+        const match = f === 'all' || card.dataset.categories!.split(',').includes(f);
+        card.hidden = !match;
+        if (match) shown++;
+      });
+      if (status) status.textContent = `${shown} project${shown === 1 ? '' : 's'} shown`;
+    }),
+  );
+</script>
+
+<style>
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin: 1.5rem 0 1.75rem;
+  }
+  .filters button {
+    font: inherit;
+    font-size: 0.92rem;
+    font-weight: 600;
+    padding: 0.45rem 0.95rem;
+    border-radius: 999px;
+    border: 1.5px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    cursor: pointer;
+  }
+  .filters button[aria-pressed='true'] {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  :global(:root[data-theme='dark']) .filters button[aria-pressed='true'] {
+    color: #062421;
+  }
+  .more {
+    margin-top: 3.5rem;
+    font-size: 1.4rem;
+  }
+  .small-list {
+    padding-left: 1.2rem;
+  }
+  .small-list li {
+    margin-bottom: 0.4rem;
+  }
+</style>

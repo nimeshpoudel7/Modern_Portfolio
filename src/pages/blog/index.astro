@@ -1,0 +1,43 @@
+---
+import { getCollection } from 'astro:content';
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import PostCard from '../../components/PostCard.astro';
+import Breadcrumbs from '../../components/Breadcrumbs.astro';
+import { graph, breadcrumbSchema, abs, PERSON_ID } from '../../lib/schema';
+
+const posts = (await getCollection('blog', ({ data }) => !data.draft)).sort((a, b) => b.data.pubDate.valueOf() - a.data.pubDate.valueOf());
+const crumbs = [
+  { name: 'Home', path: '/' },
+  { name: 'Writing', path: '/blog/' },
+];
+const jsonLd = graph(breadcrumbSchema(crumbs), {
+  '@type': 'Blog',
+  name: 'Writing by Nimesh Poudel',
+  url: abs('/blog/'),
+  author: { '@id': PERSON_ID },
+  blogPost: posts.map((p) => ({ '@type': 'BlogPosting', headline: p.data.title, url: abs(`/blog/${p.id}/`), datePublished: p.data.pubDate.toISOString() })),
+});
+---
+
+<BaseLayout
+  title="Writing on AI Engineering & Full-Stack: Nimesh Poudel"
+  description="Practical articles by Nimesh Poudel on LLM structured outputs, AI agents, evals in CI, PostgreSQL constraints, fintech pricing and accessible web apps."
+  path="/blog/"
+  ogImage="/og/blog.png"
+  jsonLd={jsonLd}
+>
+  <section class="section">
+    <div class="prose-width">
+      <Breadcrumbs items={crumbs} />
+      <h1>Writing</h1>
+      <p class="lead">
+        Lessons from production code: AI engineering with Claude, PostgreSQL, real-time systems and accessibility. Each article comes from a project I built. <a
+          href="/rss.xml">Subscribe via RSS</a
+        >.
+      </p>
+      <div>
+        {posts.map((p) => <PostCard post={p} headingLevel="h2" />)}
+      </div>
+    </div>
+  </section>
+</BaseLayout>

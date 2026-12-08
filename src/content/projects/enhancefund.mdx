@@ -1,0 +1,138 @@
+---
+title: 'EnhanceFund: Peer-to-Peer Lending with Explainable AI'
+seoTitle: 'EnhanceFund: P2P Lending Platform with Claude AI'
+description: 'Case study: a Django + React peer-to-peer lending platform with risk-based pricing, Stripe repayments and Claude features that explain but never decide.'
+summary: 'A peer-to-peer lending platform with borrower, investor and staff portals, risk-based interest rates, Stripe repayments, real-time notifications, and Claude features that explain decisions without making them.'
+role: 'Full-stack developer: Django API, React front end, pricing logic, AI features'
+period: '2024–2026'
+categories: ['Fintech', 'AI', 'Full-Stack', 'Real-time']
+stack: ['Python', 'Django', 'Django REST Framework', 'Django Channels', 'React', 'Vite', 'PostgreSQL', 'Redis', 'Stripe', 'Anthropic Claude', 'pdfplumber', 'pandas', 'WebSockets', 'Railway']
+languages: ['Python', 'JavaScript']
+repo: 'https://github.com/nimeshpoudel7/enhancefund'
+highlights:
+  - { value: '3', label: 'portals: borrower, investor, staff' }
+  - { value: '5', label: 'Claude features, each with a no-key fallback' }
+  - { value: 'A–E', label: 'explainable risk tiers driving the interest rate' }
+  - { value: '14', label: 'built-in reports behind plain-English analytics' }
+order: 2
+featured: true
+published: 2026-12-08
+---
+
+import Flow from '../../components/Flow.astro';
+
+## The problem
+
+Peer-to-peer lending connects people who need a loan with people who want to invest. To work, the platform has to answer three questions honestly:
+
+1. **How risky is this borrower?** Ideally from evidence like bank statements, not just a self-declared form.
+2. **What interest rate is fair** for that risk and that repayment schedule?
+3. **What will the investor actually earn** after platform fees?
+
+EnhanceFund answers all three across a borrower portal, an investor portal and a staff portal, with Stripe handling repayments and WebSockets pushing notifications in real time.
+
+## Architecture
+
+<Flow
+  title="EnhanceFund architecture"
+  rows={[
+    [{ label: 'React (Vite) SPA', sub: 'borrower · investor · staff' }],
+    [{ label: 'Django REST API', sub: 'role-based permissions', accent: true }, { label: 'Django Channels', sub: 'WebSocket notifications' }],
+    [{ label: 'PostgreSQL', sub: 'loans · schedules · KYC' }, { label: 'Stripe', sub: 'repayment links' }, { label: 'ai_service.py', sub: 'the only Claude client', accent: true }],
+  ]}
+  caption="One Django back end with role-based access, a React front end, and a single module that talks to Claude."
+/>
+
+## The money maths
+
+All pricing is plain, deterministic Python, so it is testable and auditable.
+
+**Interest rate = base rate + payment-frequency adjustment + risk-tier adjustment.**
+
+```python
+BASE_RATE = 10.0
+FREQUENCY_ADJUSTMENT = {'monthly': 0.0, '3_monthly': 1.5, 'one_time': 5.5}
+TIER_ADJUSTMENT = {'A': -2.0, 'B': 0.0, 'C': 2.0, 'D': 4.5, 'E': 7.0}
+UNRATED_TIER = 'C'  # borrowers without an analysed statement are priced as medium risk
+
+def interest_rate(payment_frequency, tier=None):
+    tier = tier or UNRATED_TIER
+    return round(BASE_RATE + FREQUENCY_ADJUSTMENT.get(payment_frequency, 0.0)
+                 + TIER_ADJUSTMENT.get(tier, 0.0), 2)
+```
+
+A monthly-repayment loan for a tier-A borrower is priced at 8%. A one-time repayment for a tier-E borrower is priced at 22.5%. Paying less often carries more risk, so it costs more.
+
+From the rate, the API computes the total payable with monthly compounding, generates a repayment schedule (12, 4 or 1 instalments), and enables the "Pay" button 15 days before each due date. A missed instalment picks up a 5% late fee, at most once per calendar month. Repayments go through Stripe payment links tied to the instalment ID.
+
+On the investor side, the platform keeps a 3% cut of interest, so investors earn **97% of the loan rate**. Portfolio value combines principal invested, returns already realized on closed loans, and expected returns on open ones. Investor dashboards chart all of it.
+
+I go deeper on the pricing model, and on what I would change, in [Risk-based loan pricing in Python](/blog/risk-based-loan-pricing-python-django/).
+
+## Explainable risk from a bank statement
+
+Borrowers upload a PDF bank statement. The pipeline runs in four steps, and only two of them use AI:
+
+| Step | What happens | AI? |
+|---|---|---|
+| Extract | Read the PDF and pull out transactions + categories for **any** bank | **Claude** returns schema-validated JSON (fallback: Scotia/RBC regex + keyword rules) |
+| Measure | Verified monthly income, income regularity, debt-to-income, bounced payments (NSF), overdrafts, gambling share, savings buffer | No: Python |
+| Check | Opening + transactions = closing balance, name on statement vs KYC name, signs of an edited PDF, too few transactions | No: Python |
+| Score | Points per risk factor → score 0–100 → tier A–E, with reasons and strengths | No: fixed rules |
+| Explain | A 3–4 line note for investors | **Claude** (fallback: a template) |
+
+The score is fully explainable. Each factor carries its points and a human-readable reason, for example "41% of income already goes to debt payments". Investors see the tier, the note and a "Why this score?" panel. The tier then feeds straight into the interest rate above.
+
+## Claude everywhere, deciding nowhere
+
+The rule across the whole codebase: **Python does the maths and makes decisions; the model reads, labels, converts text to filters and writes explanations.** Every AI feature goes through one module, which handles structured JSON output, error handling and redaction.
+
+```python
+# Long digit runs (account / card / routing numbers) never need to leave the server.
+_LONG_NUMBER = re.compile(r"\b\d[\d\s-]{7,}\d\b")
+
+def redact(text):
+    """Mask account-number-like sequences, keeping the last 4 digits."""
+    def _mask(match):
+        digits = re.sub(r"\D", "", match.group(0))
+        return match.group(0) if len(digits) < 8 else "****" + digits[-4:]
+    return _LONG_NUMBER.sub(_mask, text or "")
+```
+
+The five features:
+
+1. **Statement analysis** (above).
+2. **AI loan search for investors.** "Low-risk loans under a year paying over 10%" becomes a filter object. Every value is then re-validated in Python (allowed tiers, numeric ranges, sort keys) before it reaches the Django ORM. **The model never writes SQL.**
+3. **A support chatbot** grounded in a help-centre FAQ and the user's *own* account data: KYC status, loans and EMIs. It never sees passwords or account numbers.
+4. **Staff loan summaries:** a paragraph, a suggested decision, key points and concerns. A guard function overrides the model. It can never suggest "approve" if KYC isn't verified or the statement was flagged.
+5. **Plain-English analytics for staff.** The model picks one of 14 built-in reports plus a period and filters, and the ORM runs it.
+
+```python
+def guard_recommendation(recommendation, facts):
+    """Business rules the AI cannot override."""
+    risk = facts["borrower"].get("latest_risk_analysis") or {}
+    if facts["borrower"].get("kyc_status") != "verified" and recommendation == "approve":
+        return "review"
+    if (risk.get("flags") or risk.get("needs_review")) and recommendation == "approve":
+        return "review"
+    if not risk and recommendation == "approve":
+        return "review"
+    return recommendation
+```
+
+If `ANTHROPIC_API_KEY` is missing, every feature falls back to rules, so the product still works. The tests mock the AI client, so the whole suite runs offline at no cost. More in [Let the AI explain, not decide](/blog/ai-explains-not-decides-claude-fintech/).
+
+## Results
+
+- A working lending flow from KYC to listing, investment, repayment schedule and Stripe payment, with real-time notifications over Django Channels.
+- Five AI features shipped safely: redaction, structured outputs, guard rules and offline fallbacks.
+- Deployed to Railway, with Python 3.13 build issues fixed along the way.
+
+## What I'd do next
+
+Reviewing my own maths, I found things I would change:
+
+- **Use a real amortization schedule.** The total payable compounds the full principal over the whole term and then splits it into equal instalments. That charges interest on money already repaid: about $1,268 instead of $662 on $10,000 at 12% for a year. The fix is in [this article](/blog/risk-based-loan-pricing-python-django/).
+- **Move late fees into an idempotent daily job.** They are currently applied while the repayment list is being read.
+- **Expected investor returns should be time-weighted** by the remaining term, and should exclude defaulted loans.
+- **Credit utilization** in the legacy scorer assumes a fixed credit limit. The newer statement pipeline replaces it, so the old path should be removed.

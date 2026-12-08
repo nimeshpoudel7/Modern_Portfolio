@@ -1,0 +1,43 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import Breadcrumbs from '../components/Breadcrumbs.astro';
+import FormattedDate from '../components/FormattedDate.astro';
+import { graph, breadcrumbSchema } from '../lib/schema';
+
+// Update this page monthly. A fresh /now page is a small, honest freshness signal.
+const updated = new Date('2026-12-08');
+const crumbs = [
+  { name: 'Home', path: '/' },
+  { name: 'Now', path: '/now/' },
+];
+---
+
+<BaseLayout
+  title="Now: What Nimesh Poudel Is Working On"
+  description="What Nimesh Poudel is focused on right now: AI engineering projects, writing about production LLM systems, and looking for full-stack and AI roles."
+  path="/now/"
+  ogImage="/og/now.png"
+  jsonLd={graph(breadcrumbSchema(crumbs))}
+>
+  <section class="section">
+    <div class="prose-width prose">
+      <Breadcrumbs items={crumbs} />
+      <h1>Now</h1>
+      <p class="muted">Updated <FormattedDate date={updated} /> · Toronto, Canada</p>
+      <ul>
+        <li>
+          <strong>Hardening AI features.</strong> Running the <a href="/projects/handshape/">Handshape</a> eval suite against real models and tuning prompts
+          from the results.
+        </li>
+        <li>
+          <strong>Writing.</strong> Publishing what I learned building these systems, starting with <a
+            href="/blog/llm-structured-outputs-in-production/">reliable structured outputs</a
+          > and <a href="/blog/postgres-exclusion-constraints-prevent-double-booking/">preventing double-bookings in Postgres</a>.
+        </li>
+        <li><strong>Stockbot.</strong> Improving the scanner and dashboard, with Claude explaining signals it already computed.</li>
+        <li><strong>Open to conversations</strong> about full-stack and AI engineering work in Toronto or remote. <a href="/contact/">Say hello</a>.</li>
+      </ul>
+      <p class="muted">This is a <a href="https://nownownow.com/about">now page</a>.</p>
+    </div>
+  </section>
+</BaseLayout>

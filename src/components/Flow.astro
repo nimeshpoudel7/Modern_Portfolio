@@ -1,0 +1,106 @@
+---
+// Accessible SVG architecture/flow diagram. Each row holds 1–4 boxes; arrows connect rows top to bottom.
+interface Box {
+  label: string;
+  sub?: string;
+  accent?: boolean;
+}
+interface Props {
+  title: string;
+  rows: Box[][];
+  caption?: string;
+}
+const { title, rows, caption } = Astro.props;
+const W = 720;
+const BOX_H = 64;
+const GAP = 40;
+const PAD = 4;
+const H = rows.length * BOX_H + (rows.length - 1) * GAP + PAD * 2;
+const id = `flow-${Math.abs([...title].reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7))}`;
+const layout = rows.map((row, r) => {
+  const y = PAD + r * (BOX_H + GAP);
+  const gutter = 14;
+  const w = (W - PAD * 2 - gutter * (row.length - 1)) / row.length;
+  return row.map((b, i) => ({ ...b, x: PAD + i * (w + gutter), y, w }));
+});
+const description = rows.map((row) => row.map((b) => b.label + (b.sub ? ` (${b.sub})` : '')).join(', ')).join(' → ');
+---
+
+<figure class="diagram">
+  <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-labelledby={`${id}-t ${id}-d`} width={W} height={H}>
+    <title id={`${id}-t`}>{title}</title>
+    <desc id={`${id}-d`}>{description}</desc>
+    <defs>
+      <marker id={`${id}-arrow`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" class="arrowhead"></path>
+      </marker>
+    </defs>
+    {
+      layout.slice(1).map((row, r) => {
+        // Layer-to-layer "bus": each box in the upper row drops to a shared line, which feeds every box below.
+        const prev = layout[r];
+        const y1 = prev[0].y + BOX_H;
+        const y2 = row[0].y;
+        const busY = y1 + (y2 - y1) / 2;
+        const xs = [...prev, ...row].map((b) => b.x + b.w / 2);
+        const left = Math.min(...xs);
+        const right = Math.max(...xs);
+        return (
+          <g>
+            {prev.map((b) => <line x1={b.x + b.w / 2} y1={y1} x2={b.x + b.w / 2} y2={busY} class="edge" />)}
+            {right > left && <line x1={left} y1={busY} x2={right} y2={busY} class="edge" />}
+            {row.map((b) => <line x1={b.x + b.w / 2} y1={busY} x2={b.x + b.w / 2} y2={y2 - 3} class="edge" marker-end={`url(#${id}-arrow)`} />)}
+          </g>
+        );
+      })
+    }
+    {
+      layout.flat().map((b) => (
+        <g>
+          <rect x={b.x} y={b.y} width={b.w} height={BOX_H} rx="12" class={b.accent ? 'box accent' : 'box'} />
+          <text x={b.x + b.w / 2} y={b.y + (b.sub ? 27 : 37)} text-anchor="middle" class="label">
+            {b.label}
+          </text>
+          {b.sub && (
+            <text x={b.x + b.w / 2} y={b.y + 47} text-anchor="middle" class="sub">
+              {b.sub}
+            </text>
+          )}
+        </g>
+      ))
+    }
+  </svg>
+  {caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<style>
+  .diagram svg {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+  .box {
+    fill: var(--surface);
+    stroke: var(--border);
+    stroke-width: 1.5;
+  }
+  .box.accent {
+    fill: var(--accent-soft);
+    stroke: var(--accent);
+  }
+  .label {
+    fill: var(--text);
+    font: 700 15px var(--font);
+  }
+  .sub {
+    fill: var(--muted);
+    font: 500 12.5px var(--font);
+  }
+  .edge {
+    stroke: var(--muted);
+    stroke-width: 1.6;
+  }
+  .arrowhead {
+    fill: var(--muted);
+  }
+</style>

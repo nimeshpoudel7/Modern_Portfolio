@@ -1,0 +1,175 @@
+---
+title: 'Building a Real-Time Stock Alert Bot in Python (Alpaca, Finnhub, ntfy)'
+seoTitle: 'Real-Time Stock Alert Bot in Python with WebSockets'
+description: 'Build a real-time stock alert bot in Python: Alpaca and Finnhub WebSockets, tick-to-candle aggregation, a state machine with hysteresis, and ntfy push.'
+pubDate: 2026-12-08
+tags: ['Python', 'WebSockets', 'asyncio', 'Real-time', 'Trading tools']
+project: 'stockbot'
+tldr: "Stream trades from free WebSocket feeds behind a provider abstraction, reconnecting with exponential backoff. Aggregate ticks into 1-minute candles in memory, and run each alert on a state machine persisted in SQLite (ARMED, TRIGGERED, COOLDOWN, ARMED) with a cooldown and a hysteresis band, so you get one push per real event and nothing on restart. Deliver pushes with ntfy: free, no account, about one second to your phone."
+---
+
+> **Not financial advice.** This post is about software engineering. The bot sends information and never trades.
+
+I wanted real-time stock alerts on my phone without paying for a data terminal, without a Telegram bot, and without the classic problem: the price hovers around your alert line and your phone buzzes 20 times in a minute. So I built [Stockbot](/projects/stockbot/), a self-hosted Python engine. Here's how the core works.
+
+## The shape of the system
+
+```text
+Alpaca IEX WebSocket (real-time trades, ≤30 symbols)
+Finnhub WebSocket    (overflow, symbols 31–39)
+        │ ticks
+        ▼
+FeedManager ──► asyncio.Queue ──► AlertEngine ──► ntfy push ──► phone
+                                      │
+                                   SQLite (alert state, events, candles, caches)
+                                      │
+                                FastAPI dashboard (CRUD, charts, backtests)
+```
+
+Everything runs in one asyncio process under systemd. The interesting parts are the **feed layer**, **tick-to-candle aggregation**, and the **alert state machine**.
+
+## 1. Feeds: a provider abstraction with reconnects
+
+Free real-time US stock data has limits. Alpaca's free plan streams IEX trades for up to 30 symbols, and Finnhub's free WebSocket can cover more. A `FeedManager` assigns symbols across providers, so the engine never knows or cares where a tick came from. Every provider pushes the same `Tick`:
+
+```python
+Tick = namedtuple("Tick", ["symbol", "price", "size", "ts"])  # ts = epoch seconds
+```
+
+Each provider's `run()` loop owns its connection and **reconnects forever with exponential backoff**, capped at 60 seconds:
+
+```python
+async def run(self, symbols, queue):
+    backoff = 1
+    while symbols:
+        try:
+            async with await ws_connect(self.WS_URL, ping_interval=20, ping_timeout=20) as ws:
+                await ws.send(json.dumps({"action": "auth", "key": self.key, "secret": self.secret}))
+                # …wait for {"T": "success", "msg": "authenticated"}…
+                await ws.send(json.dumps({"action": "subscribe", "trades": symbols}))
+                backoff = 1                                    # healthy again: reset
+                async for raw in ws:
+                    for msg in json.loads(raw):
+                        if msg.get("T") == "t":                # trade messages only
+                            queue.put_nowait(Tick(msg["S"], float(msg["p"]), int(msg.get("s", 0)),
+                                                  _parse_alpaca_ts(msg["t"])))
+        except Exception as e:                                 # reconnect on anything
+            log.warning("alpaca disconnected (%s); retry in %ss", e, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+```
+
+Three details save you pain:
+
+- **Reset the backoff only after a successful subscribe**, not just after connecting.
+- **Skip malformed ticks** with a debug log. Never let one bad message kill the loop.
+- **Warm up before streaming.** On start-up the manager backfills 1-minute and daily bars over REST, so RSI, moving averages and the 52-week range are correct from the first tick.
+
+## 2. Ticks to candles, in memory
+
+Some alerts fire on **every tick** (price above or below a level, day % change, a 52-week high). Others need **closed bars** (RSI crosses, SMA crosses, volume spikes, Bollinger breaks). The engine builds 1-minute candles as ticks arrive:
+
+```python
+def on_tick(self, symbol, price, size, ts):
+    st = self.market.get(symbol)
+    minute = int(ts // 60 * 60)
+    if st.forming is None or st.forming["ts"] != minute:
+        if st.forming is not None:                     # a new minute: finalize the previous bar
+            st.bars.append(st.forming)
+            self.store.candles_save(symbol, "1m", [st.forming])
+            self._evaluate(symbol, BAR_TYPES, st.forming["c"], ts, bar=st.forming, bars=list(st.bars), tf="1m")
+            self._roll_mtf(st, symbol, st.forming, ts)  # build 5m / 15m / 1h bars from 1m bars
+        st.forming = {"ts": minute, "o": price, "h": price, "l": price, "c": price, "v": 0.0}
+    f = st.forming
+    f["h"], f["l"], f["c"] = max(f["h"], price), min(f["l"], price), price
+    f["v"] += size
+    self._evaluate(symbol, TICK_TYPES, price, ts)
+```
+
+Higher timeframes are rolled up from 1-minute bars, so an alert can target 5-minute, 15-minute or 1-hour closes without another data subscription. Bars are kept in a bounded `deque` (300 by default), so memory stays flat no matter how long the bot runs.
+
+## 3. The alert state machine: one push per real event
+
+This is the heart of the bot, and the part most alert scripts get wrong.
+
+```text
+ARMED → TRIGGERED → COOLDOWN → ARMED
+                       ↘ EXPIRED  (one-time alerts, or past expires_at)
+```
+
+**TRIGGERED is transient.** When a rule matches, the engine sends the push, records the event, and immediately moves the alert to COOLDOWN, or to EXPIRED for one-time alerts:
+
+```python
+def _fire(self, alert, price, ts, detail):
+    ok = self.notify(f"🔔 {alert['symbol']} ${price:,.2f}", f"{detail} — triggered {_et(ts)}",
+                     alert.get("ntfy_priority", 3), ["chart_with_upwards_trend"])
+    self.store.event_record(alert["id"], alert["symbol"], price, detail + ("" if ok else " [push failed]"), trigger_ts=ts)
+    if alert.get("one_time"):
+        self.store.state_set(alert["id"], state="EXPIRED", rearm_ref=price)
+    else:
+        until = datetime.fromtimestamp(ts + alert.get("cooldown_min", 15) * 60, tz=timezone.utc).isoformat()
+        self.store.state_set(alert["id"], state="COOLDOWN", cooldown_until=until, rearm_ref=price)
+```
+
+**Re-arming needs two conditions.** The cooldown must have elapsed, **and** the price must have moved back past the trigger by a hysteresis band (0.5% by default):
+
+```python
+def _rearm_ok(self, alert, state, symbol, price):
+    """Hysteresis: price must move back past the trigger before re-arm."""
+    h = alert.get("hysteresis_pct", 0.005) or 0.0
+    ref = state.get("rearm_ref")
+    if alert["type"] == "price_above" and ref:
+        return price <= ref * (1 - h)
+    if alert["type"] == "price_below" and ref:
+        return price >= ref * (1 + h)
+    fired, _ = self._check(alert, symbol, price, None, None)   # indicator alerts:
+    return not fired                                           # re-arm once the condition clears
+```
+
+Picture a stock oscillating between $229.90 and $230.10 around a "$230 above" alert. Without hysteresis you get a push on every uptick. With it you get **one** push, and the alert re-arms only after the price really falls back below about $228.85.
+
+**State lives in SQLite**, so a crash or a `systemctl restart` never re-fires an alert that already went off. A **dedupe key** (alert ID + minute bucket) makes "fired twice in the same minute" impossible even if a code path is hit twice.
+
+## 4. Push delivery with ntfy
+
+[ntfy](https://ntfy.sh) is a free, open-source push service. Install the app, subscribe to a topic, and POST to it. Two lessons:
+
+```python
+def send_ntfy(server, topic, title, message, priority=3, tags=None, retries=2):
+    body = {"topic": topic, "title": title, "message": fit_message(message),
+            "priority": max(1, min(5, int(priority))), "tags": tags or ["chart_with_upwards_trend"]}
+    # JSON publishing goes to the server ROOT; the topic travels in the body.
+    # Posting JSON to /<topic> makes ntfy treat the whole JSON document as the message text.
+    url = server.rstrip("/") + "/"
+    for attempt in range(retries + 1):
+        try:
+            if requests.post(url, json=body, timeout=30).status_code == 200:
+                return True
+        except Exception:          # never crash the engine on notify
+            pass
+        time.sleep(2)
+    return False
+```
+
+- **Post JSON to the server root**, with the topic in the body. Posting JSON to `/<topic>` sends the raw JSON document to your phone. I learned that the fun way.
+- **Treat the topic name as a password.** Public ntfy servers are public, and the topic name is the only secret. Use something like `stockbot-q8x2m-alerts`, never `myalerts`.
+- **Messages have a size limit** (about 4 KB). `fit_message` trims at a paragraph boundary and adds "…more on the dashboard".
+- **A failed push is recorded on the event** (`[push failed]`) instead of crashing the engine.
+
+## 5. Staying inside free tiers
+
+The rate limits shape the design. Fundamentals are cached in SQLite for 24 hours. Company-event polling runs only for symbols with an **armed** event alert, at most once a day per data type. The market regime (SPY against its 200-day average) refreshes once a day. The result is **about 50 Finnhub calls a day**, nowhere near the free limit.
+
+## 6. Test the engine without a market
+
+The engine takes `notify_fn` and a store as dependencies, so tests feed it synthetic ticks and assert on pushes and state transitions. Fire once, stay quiet inside the band, re-arm after hysteresis, never re-fire after a simulated restart. The project has **460+ tests** across the engine, indicators, fundamentals, scanner and dashboard.
+
+## Takeaways
+
+1. **Abstract the data providers** and reconnect with capped exponential backoff.
+2. **Aggregate ticks into candles** yourself, with bounded memory.
+3. **Use a persisted state machine** with a cooldown, **hysteresis** and a dedupe key for alerts that don't spam.
+4. **ntfy** is a great free push channel. Post JSON to the root and keep the topic secret.
+5. **Design for the free tier** with caches and on-demand polling.
+
+The dashboard, scanner, backtests and the Claude explainer layer are in the [Stockbot case study](/projects/stockbot/).

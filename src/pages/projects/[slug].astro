@@ -1,0 +1,156 @@
+---
+import { getCollection, render } from 'astro:content';
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import Breadcrumbs from '../../components/Breadcrumbs.astro';
+import PostCard from '../../components/PostCard.astro';
+import { graph, breadcrumbSchema, abs, PERSON_ID } from '../../lib/schema';
+
+export async function getStaticPaths() {
+  const projects = await getCollection('projects');
+  return projects.map((project) => ({ params: { slug: project.id }, props: { project } }));
+}
+
+const { project } = Astro.props;
+const { Content } = await render(project);
+const d = project.data;
+const path = `/projects/${project.id}/`;
+const related = (await getCollection('blog', ({ data }) => !data.draft && data.project === project.id)).sort(
+  (a, b) => b.data.pubDate.valueOf() - a.data.pubDate.valueOf(),
+);
+const all = (await getCollection('projects')).sort((a, b) => a.data.order - b.data.order);
+const idx = all.findIndex((p) => p.id === project.id);
+const next = all[(idx + 1) % all.length];
+
+const crumbs = [
+  { name: 'Home', path: '/' },
+  { name: 'Projects', path: '/projects/' },
+  { name: d.title, path },
+];
+
+const work: Record<string, unknown> = {
+  '@type': d.repo ? 'SoftwareSourceCode' : 'CreativeWork',
+  '@id': `${abs(path)}#work`,
+  name: d.title,
+  headline: d.seoTitle,
+  description: d.description,
+  url: abs(path),
+  image: abs(`/og/projects/${project.id}.png`),
+  author: { '@id': PERSON_ID },
+  creator: { '@id': PERSON_ID },
+  datePublished: d.published.toISOString(),
+  dateModified: (d.updated ?? d.published).toISOString(),
+  keywords: [...d.categories, ...d.stack].join(', '),
+  inLanguage: 'en-CA',
+};
+if (d.repo) {
+  work.codeRepository = d.repo;
+  work.programmingLanguage = d.languages;
+}
+const jsonLd = graph(work, breadcrumbSchema(crumbs));
+---
+
+<BaseLayout
+  title={d.seoTitle}
+  description={d.description}
+  path={path}
+  ogImage={`/og/projects/${project.id}.png`}
+  type="article"
+  jsonLd={jsonLd}
+  publishedTime={d.published}
+  modifiedTime={d.updated ?? d.published}
+>
+  <article>
+    <header class="section head">
+      <div class="prose-width">
+        <Breadcrumbs items={crumbs} />
+        <ul class="tags" aria-label="Categories">{d.categories.map((c) => <li class="tag">{c}</li>)}</ul>
+        <h1>{d.title}</h1>
+        <p class="lead">{d.summary}</p>
+        <dl class="facts">
+          <div><dt>My role</dt><dd>{d.role}</dd></div>
+          <div><dt>When</dt><dd>{d.period}</dd></div>
+          <div>
+            <dt>Code</dt>
+            <dd>{d.repo ? <a href={d.repo}>View on GitHub</a> : d.repoNote}</dd>
+          </div>
+        </dl>
+        <ul class="stat-row" aria-label="Highlights">
+          {
+            d.highlights.map((h) => (
+              <li class="stat">
+                <strong>{h.value}</strong>
+                <span>{h.label}</span>
+              </li>
+            ))
+          }
+        </ul>
+      </div>
+    </header>
+
+    <div class="prose-width prose">
+      <Content />
+
+      <h2>Stack</h2>
+      <ul class="tags stack" aria-label="Technologies">{d.stack.map((s) => <li class="tag">{s}</li>)}</ul>
+    </div>
+  </article>
+
+  <aside class="section prose-width" aria-labelledby="related">
+    {
+      related.length > 0 && (
+        <>
+          <h2 id="related">Articles from this project</h2>
+          {related.map((p) => <PostCard post={p} />)}
+        </>
+      )
+    }
+    <p class="next">
+      {related.length === 0 && <span id="related" class="visually-hidden">More</span>}
+      Next case study: <a href={`/projects/${next.id}/`}>{next.data.title}</a>
+    </p>
+    <div class="card cta">
+      <p><strong>Want to talk about this project?</strong> I'm happy to walk through the code and decisions.</p>
+      <div class="btn-row">
+        <a class="btn btn-primary" href="/contact/">Contact me</a>
+        <a class="btn btn-ghost" href="/projects/">All projects</a>
+      </div>
+    </div>
+  </aside>
+</BaseLayout>
+
+<style>
+  .head {
+    padding-bottom: 1rem;
+  }
+  .facts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+    gap: 1rem;
+    margin: 1.5rem 0 0;
+    padding: 1rem 1.25rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+  }
+  dt {
+    font-size: 0.8rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+  dd {
+    margin: 0.2rem 0 0;
+    font-weight: 600;
+  }
+  .stack {
+    margin-bottom: 1rem;
+  }
+  .next {
+    margin: 2rem 0 1.5rem;
+    font-weight: 600;
+  }
+  .cta p {
+    margin-bottom: 1rem;
+  }
+</style>

@@ -1,0 +1,73 @@
+---
+import { SITE } from '../data/site.js';
+const year = new Date().getFullYear();
+---
+
+<footer class="site-footer">
+  <div class="container cols">
+    <div>
+      <p class="name">{SITE.name}</p>
+      <p class="muted small">{SITE.jobTitle} · {SITE.location.city}, {SITE.location.country}</p>
+    </div>
+    <nav aria-label="Footer">
+      <ul>
+        <li><a href="/projects/">Projects</a></li>
+        <li><a href="/blog/">Writing</a></li>
+        <li><a href="/uses/">Uses</a></li>
+        <li><a href="/now/">Now</a></li>
+        <li><a href="/rss.xml">RSS</a></li>
+      </ul>
+      <ul>
+        <li><a href={SITE.social.github} rel="me">GitHub</a></li>
+        <li><a href={SITE.social.linkedin} rel="me">LinkedIn</a></li>
+        <li><a href={`mailto:${SITE.email}`}>Email</a></li>
+      </ul>
+    </nav>
+  </div>
+  <div class="container">
+    <p class="muted small legal">© {year} {SITE.name}. Built with Astro, accessible to WCAG 2.2 AA.</p>
+  </div>
+</footer>
+
+<style>
+  .site-footer {
+    border-top: 1px solid var(--border);
+    padding-block: 2.5rem 1.5rem;
+    margin-top: 2rem;
+  }
+  .cols {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 1.5rem;
+  }
+  .name {
+    font-weight: 750;
+    margin: 0 0 0.25rem;
+  }
+  .small {
+    font-size: 0.9rem;
+  }
+  nav {
+    display: flex;
+    gap: 2.5rem;
+  }
+  ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 0.35rem;
+  }
+  a {
+    color: var(--muted);
+    text-decoration: none;
+  }
+  a:hover {
+    color: var(--text);
+    text-decoration: underline;
+  }
+  .legal {
+    margin: 1.5rem 0 0;
+  }
+</style>
